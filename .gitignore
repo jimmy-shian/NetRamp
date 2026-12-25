@@ -1,7 +1,11 @@
 /target/
 /target_hover/
 /target_*/
+/vendor/
 *.exe
+*.dll
+*.sys
+*.zip
 *.pdb
 *.d
 proxy_backup.tsv

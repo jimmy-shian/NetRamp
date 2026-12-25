@@ -179,7 +179,13 @@ impl TrayIcon {
         }
     }
 
-    pub fn show_context_menu(&self, paused: bool, env_mounted: bool, current_kbps: u64) {
+    pub fn show_context_menu(
+        &self,
+        paused: bool,
+        is_windivert: bool,
+        env_mounted: bool,
+        current_kbps: u64,
+    ) {
         let menu = unsafe { CreatePopupMenu() };
         if menu == 0 {
             return;
@@ -209,23 +215,38 @@ impl TrayIcon {
             };
             append_item(menu, flags, id, label);
         }
+        if !is_windivert {
+            unsafe {
+                AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+            }
+            append_item(
+                menu,
+                if env_mounted {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                },
+                ID_MENU_TOGGLE_ENV,
+                if env_mounted {
+                    "解除系統代理"
+                } else {
+                    "掛載系統代理"
+                },
+            );
+        }
         unsafe {
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         }
         append_item(
             menu,
-            if env_mounted {
-                MF_STRING | MF_CHECKED
+            MF_STRING,
+            ID_MENU_EXIT,
+            if is_windivert {
+                "結束"
             } else {
-                MF_STRING
+                "結束並恢復直連"
             },
-            ID_MENU_TOGGLE_ENV,
-            if env_mounted { "解除系統代理" } else { "掛載系統代理" },
         );
-        unsafe {
-            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-        }
-        append_item(menu, MF_STRING, ID_MENU_EXIT, "結束並恢復直連");
 
         let mut pt = Point { x: 0, y: 0 };
         unsafe {

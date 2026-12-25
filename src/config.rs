@@ -1,8 +1,15 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunMode {
+    Proxy,
+    WinDivert,
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
+    pub mode: RunMode,
     pub listen: SocketAddr,
     pub upload_kbps: u64,
     pub burst_bytes: usize,
@@ -24,6 +31,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            mode: RunMode::Proxy,
             listen: "127.0.0.1:18888".parse().unwrap(),
             upload_kbps: 1800,
             burst_bytes: 0,

@@ -6,8 +6,10 @@ use crate::config::Config;
 use crate::gate::ConnectionGate;
 use crate::limiter::RampLimiter;
 use crate::net_util::{is_bypass_host, is_self_addr, parse_host_port};
+use crate::packet::{extract_tls_sni, parse_ip_packet};
 use crate::proc_lookup::{classify_exe, AiGroup};
 use crate::stats::Stats;
+use crate::windivert::verify_filters_with_dll;
 
 #[test]
 fn classify_and_bypass_cases() {
@@ -193,4 +195,63 @@ fn gate_paces_new_connections() {
         leases.push(gate.acquire("api.example.com").unwrap());
     }
     assert!(start.elapsed().as_millis() >= 220);
+}
+
+#[test]
+fn packet_parser_and_tls_sni_extraction() {
+    let mut pkt = vec![0u8; 40 + 4];
+    pkt[0] = 0x45;
+    let total = pkt.len() as u16;
+    pkt[2..4].copy_from_slice(&total.to_be_bytes());
+    pkt[9] = 6;
+    pkt[12..16].copy_from_slice(&[192, 168, 0, 10]);
+    pkt[16..20].copy_from_slice(&[160, 79, 104, 10]);
+    pkt[20..22].copy_from_slice(&51234u16.to_be_bytes());
+    pkt[22..24].copy_from_slice(&443u16.to_be_bytes());
+    pkt[32] = 0x50;
+    let parsed = parse_ip_packet(&pkt).unwrap();
+    assert!(parsed.is_tcp);
+    assert!(!parsed.is_v6);
+    assert_eq!(parsed.src_port, 51234);
+    assert_eq!(parsed.dst_port, 443);
+    assert_eq!(parsed.payload_len, 4);
+
+    let host = b"api.anthropic.com";
+    let mut sni_ext = Vec::new();
+    sni_ext.extend_from_slice(&0x0000u16.to_be_bytes());
+    let ext_len = (2 + 1 + 2 + host.len()) as u16;
+    sni_ext.extend_from_slice(&ext_len.to_be_bytes());
+    let list_len = (1 + 2 + host.len()) as u16;
+    sni_ext.extend_from_slice(&list_len.to_be_bytes());
+    sni_ext.push(0);
+    sni_ext.extend_from_slice(&(host.len() as u16).to_be_bytes());
+    sni_ext.extend_from_slice(host);
+
+    let mut ch = Vec::new();
+    ch.extend_from_slice(&[0x03, 0x03]);
+    ch.extend_from_slice(&[0x11; 32]);
+    ch.push(0);
+    ch.extend_from_slice(&2u16.to_be_bytes());
+    ch.extend_from_slice(&[0x13, 0x01]);
+    ch.push(1);
+    ch.push(0);
+    ch.extend_from_slice(&(sni_ext.len() as u16).to_be_bytes());
+    ch.extend_from_slice(&sni_ext);
+
+    let mut tls = Vec::new();
+    tls.push(0x16);
+    tls.extend_from_slice(&[0x03, 0x01]);
+    let rec_len = (4 + ch.len()) as u16;
+    tls.extend_from_slice(&rec_len.to_be_bytes());
+    tls.push(0x01);
+    let ch_len = ch.len() as u32;
+    tls.extend_from_slice(&[(ch_len >> 16) as u8, (ch_len >> 8) as u8, ch_len as u8]);
+    tls.extend_from_slice(&ch);
+
+    assert_eq!(extract_tls_sni(&tls).as_deref(), Some("api.anthropic.com"));
+}
+
+#[test]
+fn windivert_filters_compile_with_real_dll() {
+    verify_filters_with_dll().unwrap();
 }

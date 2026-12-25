@@ -7,10 +7,12 @@ mod gate;
 mod gui;
 mod limiter;
 mod net_util;
+mod packet;
 mod proc_lookup;
 mod proxy;
 mod stats;
 mod tray;
+mod windivert;
 #[cfg(test)]
 mod tests;
 
@@ -22,7 +24,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use config::Config;
+use config::{Config, RunMode};
 use env_proxy::EnvProxyManager;
 use gate::ConnectionGate;
 use limiter::RampLimiter;
@@ -30,9 +32,11 @@ use net_util::wide;
 use proc_lookup::ProcessClassifier;
 use proxy::{handle_client, ProxyContext};
 use stats::Stats;
+use windivert::WinDivertEngine;
 
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const ATTACH_PARENT_PROCESS: u32 = 0xffff_ffff;
+const MB_ICONERROR: u32 = 0x10;
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -42,20 +46,41 @@ extern "system" {
     fn AttachConsole(dw_process_id: u32) -> i32;
 }
 
+#[link(name = "user32")]
+extern "system" {
+    fn MessageBoxW(hwnd: isize, lp_text: *const u16, lp_caption: *const u16, u_type: u32) -> i32;
+}
+
+fn show_error_dialog(msg: &str) {
+    let text = wide(msg);
+    let title = wide("NetRamp");
+    unsafe {
+        MessageBoxW(0, text.as_ptr(), title.as_ptr(), MB_ICONERROR);
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    if let Some(first) = args.first().map(|s| s.as_str()) {
-        if matches!(
-            first,
-            "status" | "rate" | "pause" | "resume" | "stop" | "clear-proxy" | "help" | "-h" | "--help"
-        ) {
-            unsafe {
-                AttachConsole(ATTACH_PARENT_PROCESS);
-            }
+    let is_cli = args
+        .first()
+        .map(|s| {
+            matches!(
+                s.as_str(),
+                "status" | "rate" | "pause" | "resume" | "stop" | "clear-proxy" | "help" | "-h" | "--help"
+            )
+        })
+        .unwrap_or(false);
+    if is_cli {
+        unsafe {
+            AttachConsole(ATTACH_PARENT_PROCESS);
         }
     }
     if let Err(err) = dispatch(&args) {
-        eprintln!("error: {err}");
+        if is_cli {
+            eprintln!("error: {err}");
+        } else {
+            show_error_dialog(&err);
+        }
         process::exit(1);
     }
 }
@@ -212,6 +237,15 @@ fn parse_run_config(args: &[String]) -> Result<Config, String> {
                     .filter(|s| !s.is_empty())
                     .collect();
             }
+            "--mode" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing --mode value")?;
+                cfg.mode = match v.to_ascii_lowercase().as_str() {
+                    "proxy" => RunMode::Proxy,
+                    "windivert" => RunMode::WinDivert,
+                    _ => return Err(format!("invalid mode: {v}")),
+                };
+            }
             "--no-mount-env" => cfg.mount_env = false,
             "--headless" => cfg.headless = true,
             "--hidden" => cfg.start_hidden = true,
@@ -245,13 +279,18 @@ fn run_app(cfg: Config) -> Result<(), String> {
         .map_err(|e| format!("local_addr failed: {e}"))?;
     let proxy_url = format!("http://{listen_addr}");
     let env_mgr = Arc::new(EnvProxyManager::new(proxy_url));
-    if cfg.mount_env {
-        let _ = env_mgr.mount();
-    }
     let limiter = RampLimiter::new(&cfg);
     let gate = ConnectionGate::new(&cfg);
     let stats = Arc::new(Stats::new());
     let classifier = Arc::new(ProcessClassifier::new());
+    let windivert = if cfg.mode == RunMode::WinDivert {
+        Some(WinDivertEngine::start(&cfg, Arc::clone(&stats), Arc::clone(&classifier))?)
+    } else {
+        if cfg.mount_env {
+            let _ = env_mgr.mount();
+        }
+        None
+    };
     let shutdown = Arc::new(AtomicBool::new(false));
     let ctx = Arc::new(ProxyContext {
         config: cfg.clone(),
@@ -261,6 +300,7 @@ fn run_app(cfg: Config) -> Result<(), String> {
         stats,
         env_mgr,
         classifier,
+        windivert,
         shutdown,
     });
 
@@ -323,6 +363,9 @@ fn run_app(cfg: Config) -> Result<(), String> {
     };
 
     ctx.env_mgr.force_clear_stale();
+    if let Some(wd) = &ctx.windivert {
+        wd.shutdown();
+    }
     ctx.limiter.shutdown();
     ctx.gate.shutdown();
     let _ = sampler.join();
@@ -341,8 +384,8 @@ fn print_usage() {
          netramp resume [--addr 127.0.0.1:18888]\n\
          netramp stop [--addr 127.0.0.1:18888]\n\
          netramp clear-proxy [--addr 127.0.0.1:18888]\n\
-         flags: --listen --upload-kbps --burst-bytes --slice-bytes --fast-track-kb\n\
-                --connect-per-sec --connect-burst --max-conns --max-conns-per-host\n\
-                --bypass --no-mount-env --headless --hidden"
+         flags: --mode proxy|windivert --listen --upload-kbps --burst-bytes --slice-bytes\n\
+                --fast-track-kb --connect-per-sec --connect-burst --max-conns\n\
+                --max-conns-per-host --bypass --no-mount-env --headless --hidden"
     );
 }

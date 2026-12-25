@@ -63,6 +63,9 @@ pub fn handle_control(
                 return;
             }
             ctx.limiter.set_paused(true);
+            if let Some(wd) = &ctx.windivert {
+                wd.set_paused(true);
+            }
             let body = build_status(ctx);
             let _ = write_http_response(client, "200 OK", "application/json", &body);
         }
@@ -77,6 +80,9 @@ pub fn handle_control(
                 return;
             }
             ctx.limiter.set_paused(false);
+            if let Some(wd) = &ctx.windivert {
+                wd.set_paused(false);
+            }
             let body = build_status(ctx);
             let _ = write_http_response(client, "200 OK", "application/json", &body);
         }
@@ -111,6 +117,9 @@ pub fn handle_control(
 
 pub fn trigger_shutdown(ctx: &ProxyContext) {
     ctx.shutdown.store(true, Ordering::SeqCst);
+    if let Some(wd) = &ctx.windivert {
+        wd.shutdown();
+    }
     ctx.limiter.shutdown();
     ctx.gate.shutdown();
     let wake_ip = match ctx.listen.ip() {
@@ -147,6 +156,9 @@ fn apply_query_settings(query: &str, ctx: &ProxyContext) -> Result<(), &'static 
             "upload_kbps" => {
                 let kbps = v.parse::<u64>().map_err(|_| "invalid upload_kbps")?;
                 ctx.limiter.set_upload_kbps(kbps);
+                if let Some(wd) = &ctx.windivert {
+                    wd.set_upload_kbps(kbps);
+                }
                 updated = true;
             }
             "burst_bytes" => {
@@ -179,6 +191,11 @@ fn apply_query_settings(query: &str, ctx: &ProxyContext) -> Result<(), &'static 
 fn build_status(ctx: &ProxyContext) -> String {
     let snap = ctx.stats.snapshot();
     let lim = ctx.limiter.config_snapshot();
+    let wd_queued = ctx
+        .windivert
+        .as_ref()
+        .map(|w| w.queued_packets())
+        .unwrap_or(0);
     render_status_json(
         &snap,
         lim.upload_kbps,
@@ -187,7 +204,7 @@ fn build_status(ctx: &ProxyContext) -> String {
         ctx.gate.connect_per_sec(),
         lim.paused,
         ctx.env_mgr.is_mounted(),
-        lim.queued_waiters,
+        lim.queued_waiters + wd_queued,
         ctx.gate.waiting(),
     )
 }

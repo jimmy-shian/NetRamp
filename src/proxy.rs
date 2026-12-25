@@ -16,6 +16,7 @@ use crate::net_util::{
 };
 use crate::proc_lookup::{AiGroup, ClientIdentity, ProcessClassifier};
 use crate::stats::Stats;
+use crate::windivert::WinDivertEngine;
 
 const UPLOAD_BUF_BYTES: usize = 32 * 1024;
 const DOWNLOAD_BUF_BYTES: usize = 32 * 1024;
@@ -29,6 +30,7 @@ pub struct ProxyContext {
     pub stats: Arc<Stats>,
     pub env_mgr: Arc<EnvProxyManager>,
     pub classifier: Arc<ProcessClassifier>,
+    pub windivert: Option<Arc<WinDivertEngine>>,
     pub shutdown: Arc<AtomicBool>,
 }
 

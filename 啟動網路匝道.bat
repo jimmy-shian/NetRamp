@@ -12,5 +12,10 @@ if not exist "%EXE%" (
   )
   popd
 )
-start "" "%EXE%" run --upload-kbps 1800
+net session >nul 2>&1
+if errorlevel 1 (
+  powershell -NoProfile -Command "Start-Process -FilePath '%EXE%' -ArgumentList 'run','--mode','windivert','--upload-kbps','1800' -WorkingDirectory '%APP_DIR%' -Verb RunAs"
+  exit /b 0
+)
+start "" "%EXE%" run --mode windivert --upload-kbps 1800
 exit /b 0

@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
+use crate::config::RunMode;
 use crate::control::trigger_shutdown;
 use crate::net_util::{format_bytes, format_rate_bps, wide};
 use crate::proc_lookup::AiGroup;
@@ -631,6 +632,7 @@ extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_param: isiz
                                 let lim = st.ctx.limiter.config_snapshot();
                                 tray.show_context_menu(
                                     lim.paused,
+                                    st.ctx.config.mode == RunMode::WinDivert,
                                     st.ctx.env_mgr.is_mounted(),
                                     lim.upload_kbps,
                                 );
@@ -710,14 +712,20 @@ fn execute_action(hwnd: isize, action: ButtonAction) {
         ButtonAction::TogglePause => {
             UI.with(|slot| {
                 if let Some(st) = slot.borrow().as_ref() {
-                    let paused = st.ctx.limiter.config_snapshot().paused;
-                    st.ctx.limiter.set_paused(!paused);
+                    let paused = !st.ctx.limiter.config_snapshot().paused;
+                    st.ctx.limiter.set_paused(paused);
+                    if let Some(wd) = &st.ctx.windivert {
+                        wd.set_paused(paused);
+                    }
                 }
             });
         }
         ButtonAction::ToggleEnv => {
             UI.with(|slot| {
                 if let Some(st) = slot.borrow_mut().as_mut() {
+                    if st.ctx.config.mode == RunMode::WinDivert {
+                        return;
+                    }
                     let res = if st.ctx.env_mgr.is_mounted() {
                         st.ctx.env_mgr.unmount()
                     } else {
@@ -735,6 +743,9 @@ fn execute_action(hwnd: isize, action: ButtonAction) {
             UI.with(|slot| {
                 if let Some(st) = slot.borrow().as_ref() {
                     st.ctx.limiter.set_upload_kbps(kbps);
+                    if let Some(wd) = &st.ctx.windivert {
+                        wd.set_upload_kbps(kbps);
+                    }
                 }
             });
         }
@@ -752,6 +763,7 @@ fn begin_exit(hwnd: isize) {
                 return true;
             }
             st.exiting = true;
+            unsafe { ShowWindow(hwnd, SW_HIDE) };
             st.ctx.env_mgr.force_clear_stale();
             trigger_shutdown(&st.ctx);
         }
@@ -880,7 +892,18 @@ fn paint_window(hwnd: isize) {
         let lim = st.ctx.limiter.config_snapshot();
         let gate_waiting = st.ctx.gate.waiting();
         let env_mounted = st.ctx.env_mgr.is_mounted();
-        let listen_str = st.ctx.listen.to_string();
+        let is_wd = st.ctx.config.mode == RunMode::WinDivert;
+        let wd_queued = st
+            .ctx
+            .windivert
+            .as_ref()
+            .map(|w| w.queued_packets())
+            .unwrap_or(0);
+        let listen_str = if is_wd {
+            "全域封包攔截".to_string()
+        } else {
+            st.ctx.listen.to_string()
+        };
         let hovered = st.hovered;
         let mouse_pos = st.mouse_pos;
         let env_err = st.last_env_notice.clone();
@@ -896,8 +919,9 @@ fn paint_window(hwnd: isize) {
             &snap,
             lim.upload_kbps,
             lim.paused,
+            is_wd,
             env_mounted,
-            lim.queued_waiters + gate_waiting,
+            lim.queued_waiters + gate_waiting + wd_queued,
             &listen_str,
             hovered,
             mouse_pos,
@@ -929,6 +953,7 @@ fn render_dashboard(
     snap: &StatsSnapshot,
     cap_kbps: u64,
     paused: bool,
+    is_wd: bool,
     env_mounted: bool,
     waiting_total: usize,
     listen_str: &str,
@@ -986,15 +1011,33 @@ fn render_dashboard(
     draw_round_card(
         hdc,
         env_pill,
-        if env_mounted { rgb(12, 74, 110) } else { C_CARD_ALT },
-        if env_mounted { C_AGY } else { C_BORDER },
+        if is_wd {
+            rgb(6, 78, 59)
+        } else if env_mounted {
+            rgb(12, 74, 110)
+        } else {
+            C_CARD_ALT
+        },
+        if is_wd {
+            C_GREEN
+        } else if env_mounted {
+            C_AGY
+        } else {
+            C_BORDER
+        },
         s(6),
     );
     draw_text(
         hdc,
         env_pill,
-        if env_mounted { "代理已掛載" } else { "代理未掛載" },
-        if env_mounted { C_TEXT } else { C_MUTED },
+        if is_wd {
+            "封包層模式"
+        } else if env_mounted {
+            "代理已掛載"
+        } else {
+            "代理未掛載"
+        },
+        if is_wd || env_mounted { C_TEXT } else { C_MUTED },
         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );
 
@@ -1008,8 +1051,22 @@ fn render_dashboard(
 
     unsafe { SelectObject(hdc, f_semi) };
     let btn_hide = Rect::new(width - pad - s(76), y_head + s(6), s(76), s(28));
-    let btn_env = Rect::new(btn_hide.left - s(8) - s(82), y_head + s(6), s(82), s(28));
-    let btn_pause = Rect::new(btn_env.left - s(8) - s(64), y_head + s(6), s(64), s(28));
+    let btn_pause = if is_wd {
+        Rect::new(btn_hide.left - s(8) - s(64), y_head + s(6), s(64), s(28))
+    } else {
+        let btn_env = Rect::new(btn_hide.left - s(8) - s(82), y_head + s(6), s(82), s(28));
+        draw_button(
+            hdc,
+            btn_env,
+            if env_mounted { "解除代理" } else { "掛載代理" },
+            ButtonAction::ToggleEnv,
+            hovered,
+            false,
+            radius,
+            buttons,
+        );
+        Rect::new(btn_env.left - s(8) - s(64), y_head + s(6), s(64), s(28))
+    };
     draw_button(
         hdc,
         btn_pause,
@@ -1017,16 +1074,6 @@ fn render_dashboard(
         ButtonAction::TogglePause,
         hovered,
         paused,
-        radius,
-        buttons,
-    );
-    draw_button(
-        hdc,
-        btn_env,
-        if env_mounted { "解除代理" } else { "掛載代理" },
-        ButtonAction::ToggleEnv,
-        hovered,
-        false,
         radius,
         buttons,
     );
