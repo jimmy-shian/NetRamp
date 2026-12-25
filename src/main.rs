@@ -284,6 +284,7 @@ fn run_app(cfg: Config) -> Result<(), String> {
     let stats = Arc::new(Stats::new());
     let classifier = Arc::new(ProcessClassifier::new());
     let windivert = if cfg.mode == RunMode::WinDivert {
+        let _ = env_mgr.unmount();
         Some(WinDivertEngine::start(&cfg, Arc::clone(&stats), Arc::clone(&classifier))?)
     } else {
         if cfg.mount_env {

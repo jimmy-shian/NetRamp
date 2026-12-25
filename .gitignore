@@ -1,6 +1,7 @@
 /target/
 /target_hover/
 /target_*/
+/dist/
 /vendor/
 *.exe
 *.dll

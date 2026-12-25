@@ -192,7 +192,7 @@ impl ProcessClassifier {
     }
 
     fn identity_for_pid(&self, pid: u32) -> ClientIdentity {
-        if pid == 0 {
+        if pid == 0 || pid == std::process::id() {
             return ClientIdentity {
                 group: AiGroup::Other,
                 exe_name: "unknown".to_string(),

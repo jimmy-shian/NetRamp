@@ -1,13 +1,14 @@
 # NetRamp 網路匝道
 
-針對低上傳頻寬（預設 `16 Mbps` 下載 / `3 Mbps` 上傳）打造的 Windows 本機共享上傳匝道與即時監控工具。支援兩種模式：
+針對低上傳頻寬（預設 `16 Mbps` 下載 / `3 Mbps` 上傳）打造的 Windows 本機共享上傳匝道與即時監控工具。
 
-- **封包層模式（`--mode windivert`，預設）**：透過 `WinDivert 2.2.2` 動態 WFP 驅動攔截外送封包，雙擊 `啟動網路匝道.bat`（會跳 UAC）。不修改 `HKCU\Environment`，不需要重啟電腦。
-- **代理層模式（`--mode proxy`，CLI 選用）**：透過 `127.0.0.1:18888` 本機 HTTP/CONNECT 代理限速，零驅動、免 UAC。
+- **單一可攜應用版（`網路匝道.exe`）**：內嵌 `WinDivert 2.2.2` 驅動、應用程式圖示與 `requireAdministrator` UAC 清單，免安裝，雙擊即自動提權並以封包層模式啟動。
+- **一鍵打包與啟動腳本**：雙擊 `建置單一執行檔.bat` 自動測試、編譯並輸出到 `dist\網路匝道.exe` 與桌面；雙擊 `啟動網路匝道.bat` 直接啟動。
 
 ## 功能特色
 
-- 零外部 Rust 套件：純 Rust `std` 與 Windows 系統 API，執行檔約 570 KB。
+- 零外部 Rust 套件：純 Rust `std` 與 Windows 系統 API，單一可攜執行檔約 800 KB。
+- 免安裝單檔：`WinDivert.dll` 與 `WinDivert64.sys` 內嵌於執行檔內，首次啟動釋放一次至 `%LOCALAPPDATA%\NetRamp\driver\2.2.2\`，後續雜湊相符不重複寫入。
 - AI 分道公平排隊：透過 `GetExtendedTcpTable`、`GetExtendedUdpTable` 與行程樹回溯（最長 8 層）自動歸類 `AGY`、`Claude`、`Codex`，依虛擬時間公平共享上限。
 - 僅限 AI 上行、保護下載與內網：`WinDivert` 核心過濾器只攔截外送 TCP payload 與非 DNS/NTP 的 UDP 封包；純 TCP ACK、SYN/FIN/RST、loopback、私有內網與下載封包皆不阻擋。下載數據採被動 `WINDIVERT_FLAG_SNIFF` 旁路統計。
 - 免解密網域辨識：封包層模式直接讀取 TLS ClientHello SNI 明文主機名（無 MITM、無憑證）。
@@ -19,11 +20,13 @@
 
 ```text
 NetRamp/
+├── build.rs
 ├── Cargo.toml
 ├── Cargo.lock
 ├── README.md
 ├── .gitignore
 ├── 啟動網路匝道.bat
+├── 建置單一執行檔.bat
 ├── 恢復直連.bat
 ├── scripts/
 │   ├── 啟動-AGY.bat
@@ -51,30 +54,32 @@ NetRamp/
 
 ## 快速開始
 
-### 1. 準備 WinDivert 驅動（封包層模式）
+### 1. 一鍵建置單一可攜執行檔
 
-從官方 `basil00/WinDivert` `v2.2.2` 下載 `WinDivert-2.2.2-A.zip`，將 `x64/WinDivert.dll` 與 `x64/WinDivert64.sys` 放至 `target/release/`（本專案 `.gitignore` 已排除二進位檔與 `vendor/`）。
+需求：Windows 10/11、Rust `x86_64-pc-windows-msvc` 與 Visual Studio Build Tools（含 Windows SDK `rc.exe`）。
 
-### 2. 編譯與測試
+直接雙擊 `建置單一執行檔.bat`，會自動完成：
+1. 若缺少驅動則下載官方 `WinDivert 2.2.2` 至 `vendor\windivert\x64\`。
+2. 執行 `cargo test`。
+3. 編譯單檔應用版 `NetRampApp.exe`（啟用 `portable` feature）。
+4. 輸出至 `dist\網路匝道.exe` 並同步複製到桌面 `網路匝道.exe`。
 
-```powershell
-cargo test
-cargo build --release
-```
+### 2. 啟動
 
-### 3. 啟動
+- 應用版：直接雙擊桌面 `網路匝道.exe`（自帶盾牌圖示與 UAC 提權）。
+- 批次檔：雙擊專案目錄內 `啟動網路匝道.bat`。
 
-- 雙擊 `啟動網路匝道.bat`（自動請求管理員權限並以封包層模式啟動）。
-
-### 4. 常駐與結束
+### 3. 常駐與結束
 
 - 點視窗右上角 `X` 或 `縮至系統匣`：隱藏視窗並持續背景控速。
-- 右鍵右下角圖示選 `結束`（或代理層 `結束並恢復直連`）：封包層立即放行剩餘封包並卸載驅動；代理層還原原本的使用者代理環境變數。
-- 若先前使用代理層異常關閉，雙擊 `恢復直連.bat` 手動清除環境變數。
+- 右鍵右下角圖示選 `結束`：立即放行剩餘封包並關閉驅動控制柄。
+- 若曾使用代理模式異常退出，可雙擊 `恢復直連.bat` 清除環境變數。
 
 ## CLI 指令
 
 ```powershell
+cargo test
+cargo build --release --bin NetRampApp --features portable
 netramp.exe run --mode windivert --upload-kbps 1800
 netramp.exe run --mode proxy --upload-kbps 1800
 netramp.exe status

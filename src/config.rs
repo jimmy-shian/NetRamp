@@ -31,7 +31,11 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            mode: RunMode::Proxy,
+            mode: if cfg!(feature = "portable") {
+                RunMode::WinDivert
+            } else {
+                RunMode::Proxy
+            },
             listen: "127.0.0.1:18888".parse().unwrap(),
             upload_kbps: 1800,
             burst_bytes: 0,

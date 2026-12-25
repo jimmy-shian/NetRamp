@@ -9,7 +9,7 @@ use crate::net_util::{is_bypass_host, is_self_addr, parse_host_port};
 use crate::packet::{extract_tls_sni, parse_ip_packet};
 use crate::proc_lookup::{classify_exe, AiGroup};
 use crate::stats::Stats;
-use crate::windivert::verify_filters_with_dll;
+use crate::windivert::{ensure_file_bytes, fnv1a64, verify_filters_with_dll, verify_lso_debt_cap};
 
 #[test]
 fn classify_and_bypass_cases() {
@@ -252,6 +252,28 @@ fn packet_parser_and_tls_sni_extraction() {
 }
 
 #[test]
+fn windivert_lso_jumbo_packet_respects_cap() {
+    verify_lso_debt_cap();
+}
+
+#[test]
 fn windivert_filters_compile_with_real_dll() {
     verify_filters_with_dll().unwrap();
+}
+
+#[test]
+fn embedded_driver_sync_skips_identical_rewrite() {
+    let dir = std::env::temp_dir().join("netramp_test_sync");
+    let _ = std::fs::create_dir_all(&dir);
+    let file = dir.join("sample.bin");
+    let data = b"netramp-driver-payload-check";
+    assert_ne!(fnv1a64(data), 0);
+    ensure_file_bytes(&file, data).unwrap();
+    let m1 = std::fs::metadata(&file).unwrap().modified().unwrap();
+    thread::sleep(Duration::from_millis(30));
+    ensure_file_bytes(&file, data).unwrap();
+    let m2 = std::fs::metadata(&file).unwrap().modified().unwrap();
+    assert_eq!(m1, m2);
+    let _ = std::fs::remove_file(&file);
+    let _ = std::fs::remove_dir(&dir);
 }

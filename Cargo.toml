@@ -3,9 +3,17 @@ name = "netramp"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+portable = []
+
 [[bin]]
 name = "netramp"
 path = "src/main.rs"
+
+[[bin]]
+name = "NetRampApp"
+path = "src/main.rs"
+required-features = ["portable"]
 
 [profile.release]
 opt-level = 3

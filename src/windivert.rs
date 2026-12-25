@@ -1,6 +1,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_void, CString};
+#[cfg(any(feature = "portable", test))]
+use std::fs;
 use std::net::IpAddr;
+#[cfg(any(feature = "portable", test))]
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -82,19 +86,33 @@ struct WinDivertApi {
     compile_filter: FnCompileFilter,
 }
 
+#[cfg(feature = "portable")]
+const EMBEDDED_WINDIVERT_DLL: &[u8] = include_bytes!("../vendor/windivert/x64/WinDivert.dll");
+#[cfg(feature = "portable")]
+const EMBEDDED_WINDIVERT_SYS: &[u8] = include_bytes!("../vendor/windivert/x64/WinDivert64.sys");
+
 impl WinDivertApi {
     fn load() -> Result<Self, String> {
-        let candidates = dll_candidates();
         let mut hmod = 0isize;
-        for path in &candidates {
-            if !path.exists() {
-                continue;
+        #[cfg(feature = "portable")]
+        {
+            if let Ok(dll_path) = extract_embedded_driver() {
+                let w = wide(&dll_path.to_string_lossy());
+                hmod = unsafe { LoadLibraryW(w.as_ptr()) };
             }
-            let w = wide(&path.to_string_lossy());
-            let h = unsafe { LoadLibraryW(w.as_ptr()) };
-            if h != 0 {
-                hmod = h;
-                break;
+        }
+        if hmod == 0 {
+            let candidates = dll_candidates();
+            for path in &candidates {
+                if !path.exists() {
+                    continue;
+                }
+                let w = wide(&path.to_string_lossy());
+                let h = unsafe { LoadLibraryW(w.as_ptr()) };
+                if h != 0 {
+                    hmod = h;
+                    break;
+                }
             }
         }
         if hmod == 0 {
@@ -152,6 +170,40 @@ fn get_proc(hmod: isize, name: &str) -> Result<isize, String> {
     Ok(p)
 }
 
+#[cfg(any(feature = "portable", test))]
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+#[cfg(any(feature = "portable", test))]
+pub fn ensure_file_bytes(path: &Path, expected: &[u8]) -> Result<(), String> {
+    if let Ok(existing) = fs::read(path) {
+        if existing.len() == expected.len() && fnv1a64(&existing) == fnv1a64(expected) {
+            return Ok(());
+        }
+    }
+    fs::write(path, expected).map_err(|e| format!("寫入 {} 失敗: {e}", path.display()))
+}
+
+#[cfg(feature = "portable")]
+fn extract_embedded_driver() -> Result<PathBuf, String> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join("NetRamp").join("driver").join("2.2.2");
+    fs::create_dir_all(&dir).map_err(|e| format!("建立驅動目錄失敗: {e}"))?;
+    let dll_path = dir.join("WinDivert.dll");
+    let sys_path = dir.join("WinDivert64.sys");
+    ensure_file_bytes(&dll_path, EMBEDDED_WINDIVERT_DLL)?;
+    ensure_file_bytes(&sys_path, EMBEDDED_WINDIVERT_SYS)?;
+    Ok(dll_path)
+}
+
 fn dll_candidates() -> Vec<PathBuf> {
     let mut list = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
@@ -166,6 +218,37 @@ fn dll_candidates() -> Vec<PathBuf> {
     }
     list.push(PathBuf::from("C:\\Users\\botsz\\Desktop\\NetRamp\\vendor\\windivert\\x64\\WinDivert.dll"));
     list
+}
+
+#[cfg(test)]
+pub fn verify_lso_debt_cap() {
+    let mut cfg = Config::default();
+    cfg.upload_kbps = 2500;
+    let mut st = ShaperState::new(&cfg);
+    let t0 = Instant::now();
+    st.last_refill = t0;
+    st.tokens = 0.0;
+    for _ in 0..2 {
+        let _ = st.enqueue(
+            QueuedPacket {
+                data: vec![0u8; 32 * 1024],
+                addr: WinDivertAddress::default(),
+                group: AiGroup::Agy,
+                exe_name: "agy.exe".to_string(),
+                target_label: "a.googleapis.com:443".to_string(),
+                is_tcp: true,
+                enqueued_at: t0,
+            },
+            false,
+        );
+    }
+    assert!(st.pop_next_ready(t0).is_some());
+    assert!(st.tokens < 0.0);
+    assert!(st.pop_next_ready(t0).is_none());
+    assert!(st.next_wait().unwrap() > Duration::ZERO);
+    let t1 = t0 + Duration::from_millis(120);
+    refill_tokens(&mut st.tokens, &mut st.last_refill, t1, st.rate_bps, st.burst_bytes as f64);
+    assert!(st.pop_next_ready(t1).is_some());
 }
 
 #[cfg(test)]
@@ -436,8 +519,8 @@ impl ShaperState {
         let best_lane = self.pick_bulk_lane();
         if has_interactive && (best_lane.is_none() || self.interactive_streak < MAX_INTERACTIVE_STREAK) {
             let need = self.interactive.front().unwrap().data.len() as f64;
-            if self.tokens >= need || need > self.burst_bytes as f64 {
-                self.tokens = (self.tokens - need).max(0.0);
+            if self.tokens >= need || (need > self.burst_bytes as f64 && self.tokens >= 0.0) {
+                self.tokens -= need;
                 self.interactive_streak = self.interactive_streak.saturating_add(1);
                 return self.interactive.pop_front();
             }
@@ -457,8 +540,8 @@ impl ShaperState {
             }
             if let Some(front) = self.lanes[gi].packets.front() {
                 let need = front.data.len() as f64;
-                if self.tokens >= need || need > self.burst_bytes as f64 {
-                    self.tokens = (self.tokens - need).max(0.0);
+                if self.tokens >= need || (need > self.burst_bytes as f64 && self.tokens >= 0.0) {
+                    self.tokens -= need;
                     let pkt = self.lanes[gi].packets.pop_front().unwrap();
                     self.lanes[gi].bytes = self.lanes[gi].bytes.saturating_sub(pkt.data.len());
                     let new_v = self.lanes[gi]
@@ -514,10 +597,11 @@ impl ShaperState {
             return Some(Duration::ZERO);
         }
         let need = next_len as f64;
-        if self.tokens >= need || need > self.burst_bytes as f64 {
+        if self.tokens >= need || (need > self.burst_bytes as f64 && self.tokens >= 0.0) {
             return Some(Duration::ZERO);
         }
-        let deficit = need - self.tokens;
+        let target_tokens = if need > self.burst_bytes as f64 { 0.0 } else { need };
+        let deficit = (target_tokens - self.tokens).max(1.0);
         Some(Duration::from_secs_f64((deficit / self.rate_bps).max(0.0005)).min(Duration::from_millis(50)))
     }
 
