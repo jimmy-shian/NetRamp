@@ -1,0 +1,10 @@
+/target/
+/target_hover/
+/target_*/
+*.exe
+*.pdb
+*.d
+proxy_backup.tsv
+*.log
+.DS_Store
+Thumbs.db
