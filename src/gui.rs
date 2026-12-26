@@ -1,21 +1,23 @@
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use crate::config::RunMode;
-use crate::control::trigger_shutdown;
+use crate::control::signal_shutdown;
 use crate::net_util::{format_bytes, format_rate_bps, wide};
 use crate::proc_lookup::AiGroup;
 use crate::proxy::ProxyContext;
 use crate::stats::{StatsSnapshot, FREQ_HISTORY_LEN};
 use crate::tray::{
-    TrayIcon, ID_MENU_EXIT, ID_MENU_RATE_1200, ID_MENU_RATE_1800, ID_MENU_RATE_2200,
-    ID_MENU_RATE_2500, ID_MENU_RATE_600, ID_MENU_RATE_UNLIM, ID_MENU_SHOW, ID_MENU_TOGGLE_ENV,
-    ID_MENU_TOGGLE_PAUSE, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
-    WM_TRAY_CALLBACK,
+    show_context_menu, TrayIcon, ID_MENU_EXIT, ID_MENU_RATE_1200, ID_MENU_RATE_1800,
+    ID_MENU_RATE_2200, ID_MENU_RATE_2500, ID_MENU_RATE_600, ID_MENU_RATE_UNLIM, ID_MENU_SHOW,
+    ID_MENU_TOGGLE_ENV, ID_MENU_TOGGLE_PAUSE, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+    WM_RBUTTONUP, WM_TRAY_CALLBACK,
 };
 
 pub const WINDOW_CLASS: &str = "NetRampDashboardClass";
 pub const WM_APP_SHOW: u32 = 0x8000 + 2;
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
 const WM_CREATE: u32 = 0x0001;
 const WM_DESTROY: u32 = 0x0002;
@@ -31,8 +33,10 @@ const WM_SETICON: u32 = 0x0080;
 const WM_COMMAND: u32 = 0x0111;
 const WM_TIMER: u32 = 0x0113;
 const WM_MOUSEMOVE: u32 = 0x0200;
+const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_MOUSELEAVE: u32 = 0x02a3;
 const WM_DPICHANGED: u32 = 0x02e0;
+const MSGFLT_ALLOW: u32 = 1;
 
 const WS_OVERLAPPEDWINDOW: u32 = 0x00cf_0000;
 const SW_HIDE: i32 = 0;
@@ -262,6 +266,18 @@ extern "system" {
     fn TrackMouseEvent(lp_event_track: *mut TrackMouseEventData) -> i32;
     fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> isize;
     fn PostMessageW(hwnd: isize, msg: u32, w_param: usize, l_param: isize) -> i32;
+    fn EndMenu() -> i32;
+    fn RegisterWindowMessageW(lp_string: *const u16) -> u32;
+    fn IsWindowVisible(hwnd: isize) -> i32;
+    fn IsIconic(hwnd: isize) -> i32;
+    fn SetCapture(hwnd: isize) -> isize;
+    fn ReleaseCapture() -> i32;
+    fn ChangeWindowMessageFilterEx(
+        hwnd: isize,
+        message: u32,
+        action: u32,
+        p_change_filter_struct: *mut u8,
+    ) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -314,12 +330,16 @@ struct UiState {
     tray: Option<TrayIcon>,
     buttons: Vec<HitButton>,
     hovered: Option<ButtonAction>,
+    pressed: Option<ButtonAction>,
     mouse_pos: Option<(i32, i32)>,
     upload_plot: Option<Rect>,
     freq_plot: Option<Rect>,
     tracking_leave: bool,
+    menu_open: bool,
     exiting: bool,
     last_env_notice: Option<String>,
+    last_tip_raw: Option<(bool, u64, u64, usize)>,
+    last_tip_text: Option<String>,
 }
 
 thread_local! {
@@ -342,6 +362,9 @@ pub fn run_gui(ctx: Arc<ProxyContext>, start_hidden: bool) -> Result<(), String>
     unsafe {
         SetProcessDpiAwarenessContext(-4);
     }
+    let taskbar_w = wide("TaskbarCreated");
+    let taskbar_msg = unsafe { RegisterWindowMessageW(taskbar_w.as_ptr()) };
+    TASKBAR_CREATED_MSG.store(taskbar_msg, Ordering::Relaxed);
     let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
     let class_w = wide(WINDOW_CLASS);
     let title_w = wide("NetRamp 網路匝道");
@@ -370,12 +393,16 @@ pub fn run_gui(ctx: Arc<ProxyContext>, start_hidden: bool) -> Result<(), String>
             tray: None,
             buttons: Vec::new(),
             hovered: None,
+            pressed: None,
             mouse_pos: None,
             upload_plot: None,
             freq_plot: None,
             tracking_leave: false,
+            menu_open: false,
             exiting: false,
             last_env_notice: None,
+            last_tip_raw: None,
+            last_tip_text: None,
         });
     });
     let hwnd = unsafe {
@@ -395,9 +422,16 @@ pub fn run_gui(ctx: Arc<ProxyContext>, start_hidden: bool) -> Result<(), String>
         )
     };
     if hwnd == 0 {
+        UI.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
         return Err("CreateWindowExW failed".to_string());
     }
     unsafe {
+        ChangeWindowMessageFilterEx(hwnd, WM_APP_SHOW, MSGFLT_ALLOW, std::ptr::null_mut());
+        if taskbar_msg != 0 {
+            ChangeWindowMessageFilterEx(hwnd, taskbar_msg, MSGFLT_ALLOW, std::ptr::null_mut());
+        }
         let dpi = GetDpiForWindow(hwnd);
         if dpi > 96 {
             SetWindowPos(hwnd, 0, 0, 0, scale(940, dpi), scale(670, dpi), 0x0002 | 0x0004);
@@ -434,24 +468,30 @@ pub fn run_gui(ctx: Arc<ProxyContext>, start_hidden: bool) -> Result<(), String>
 }
 
 extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize {
+    let taskbar_msg = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
+    if taskbar_msg != 0 && msg == taskbar_msg {
+        re_add_tray();
+        return 0;
+    }
     match msg {
         WM_CREATE => {
+            let dpi = unsafe { GetDpiForWindow(hwnd) };
+            let resolved_dpi = dpi.max(96);
+            let tray = TrayIcon::new(hwnd, "NetRamp 運行中");
+            let icon = tray.icon_handle();
             UI.with(|slot| {
                 if let Some(st) = slot.borrow_mut().as_mut() {
                     st.hwnd = hwnd;
-                    let dpi = unsafe { GetDpiForWindow(hwnd) };
-                    st.dpi = if dpi == 0 { 96 } else { dpi };
-                    let tray = TrayIcon::new(hwnd, "NetRamp 運行中");
-                    let icon = tray.icon_handle();
-                    if icon != 0 {
-                        unsafe {
-                            SendMessageW(hwnd, WM_SETICON, ICON_BIG, icon);
-                            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, icon);
-                        }
-                    }
+                    st.dpi = resolved_dpi;
                     st.tray = Some(tray);
                 }
             });
+            if icon != 0 {
+                unsafe {
+                    SendMessageW(hwnd, WM_SETICON, ICON_BIG, icon);
+                    SendMessageW(hwnd, WM_SETICON, ICON_SMALL, icon);
+                }
+            }
             unsafe {
                 SetTimer(hwnd, TIMER_REFRESH_ID, TIMER_REFRESH_MS, 0);
             }
@@ -459,6 +499,9 @@ extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_param: isiz
         }
         WM_ERASEBKGND => 1,
         WM_GETMINMAXINFO => {
+            if l_param == 0 {
+                return 0;
+            }
             let dpi = UI.with(|s| s.borrow().as_ref().map(|st| st.dpi).unwrap_or(96));
             let info = unsafe { &mut *(l_param as *mut MinMaxInfo) };
             info.pt_min_track_size.x = scale(840, dpi);
@@ -466,12 +509,20 @@ extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_param: isiz
             0
         }
         WM_DPICHANGED => {
-            let new_dpi = (w_param & 0xffff) as u32;
+            let new_dpi = ((w_param & 0xffff) as u32).max(96);
             UI.with(|slot| {
                 if let Some(st) = slot.borrow_mut().as_mut() {
-                    st.dpi = if new_dpi == 0 { 96 } else { new_dpi };
+                    st.dpi = new_dpi;
                 }
             });
+            if l_param != 0 {
+                let rc = unsafe { &*(l_param as *const Rect) };
+                let w = (rc.right - rc.left).max(1);
+                let h = (rc.bottom - rc.top).max(1);
+                unsafe {
+                    SetWindowPos(hwnd, 0, rc.left, rc.top, w, h, 0x0004 | 0x0010);
+                }
+            }
             unsafe {
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
@@ -479,24 +530,34 @@ extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_param: isiz
         }
         WM_TIMER => {
             if w_param == TIMER_REFRESH_ID {
-                let should_exit = UI.with(|slot| {
-                    slot.borrow()
-                        .as_ref()
-                        .map(|st| {
-                            st.ctx
-                                .shutdown
-                                .load(std::sync::atomic::Ordering::SeqCst)
-                                && !st.exiting
-                        })
-                        .unwrap_or(false)
+                let state = UI.with(|slot| {
+                    slot.borrow().as_ref().map(|st| {
+                        (
+                            st.exiting,
+                            st.menu_open,
+                            st.ctx.shutdown.load(Ordering::SeqCst),
+                        )
+                    })
                 });
-                if should_exit {
-                    begin_exit(hwnd);
+                let Some((exiting, menu_open, shutdown)) = state else {
+                    return 0;
+                };
+                if exiting {
+                    return 0;
+                }
+                if shutdown {
+                    if menu_open {
+                        unsafe { EndMenu() };
+                    } else {
+                        begin_exit(hwnd);
+                    }
                     return 0;
                 }
                 refresh_tray_tooltip();
-                unsafe {
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                if unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 } {
+                    unsafe {
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
                 }
             }
             0
@@ -514,21 +575,12 @@ extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_param: isiz
         WM_MOUSEMOVE => {
             let x = (l_param & 0xffff) as i16 as i32;
             let y = ((l_param >> 16) & 0xffff) as i16 as i32;
-            let changed = UI.with(|slot| {
+            let (need_track, changed) = UI.with(|slot| {
                 let mut guard = slot.borrow_mut();
                 let Some(st) = guard.as_mut() else {
-                    return false;
+                    return (false, false);
                 };
-                if !st.tracking_leave {
-                    let mut tme = TrackMouseEventData {
-                        cb_size: std::mem::size_of::<TrackMouseEventData>() as u32,
-                        dw_flags: TME_LEAVE,
-                        hwnd_track: hwnd,
-                        dw_hover_time: 0,
-                    };
-                    unsafe { TrackMouseEvent(&mut tme) };
-                    st.tracking_leave = true;
-                }
+                let need_track = !st.tracking_leave;
                 let hit = st
                     .buttons
                     .iter()
@@ -544,16 +596,49 @@ extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_param: isiz
                 let now_in_chart = st.upload_plot.map(|r| r.contains(x, y)).unwrap_or(false)
                     || st.freq_plot.map(|r| r.contains(x, y)).unwrap_or(false);
                 st.mouse_pos = Some((x, y));
-                if hit != st.hovered || prev_in_chart || now_in_chart {
+                let changed = hit != st.hovered || prev_in_chart || now_in_chart;
+                if changed {
                     st.hovered = hit;
-                    return true;
                 }
-                false
+                (need_track, changed)
             });
+            if need_track {
+                let mut tme = TrackMouseEventData {
+                    cb_size: std::mem::size_of::<TrackMouseEventData>() as u32,
+                    dw_flags: TME_LEAVE,
+                    hwnd_track: hwnd,
+                    dw_hover_time: 0,
+                };
+                let ok = unsafe { TrackMouseEvent(&mut tme) } != 0;
+                UI.with(|slot| {
+                    if let Some(st) = slot.borrow_mut().as_mut() {
+                        st.tracking_leave = ok;
+                    }
+                });
+            }
             if changed {
                 unsafe {
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
+            }
+            0
+        }
+        WM_LBUTTONDOWN => {
+            let x = (l_param & 0xffff) as i16 as i32;
+            let y = ((l_param >> 16) & 0xffff) as i16 as i32;
+            let pressed = UI.with(|slot| {
+                let mut guard = slot.borrow_mut();
+                let st = guard.as_mut()?;
+                let hit = st
+                    .buttons
+                    .iter()
+                    .find(|b| b.rect.contains(x, y))
+                    .map(|b| b.action);
+                st.pressed = hit;
+                hit
+            });
+            if pressed.is_some() {
+                unsafe { SetCapture(hwnd) };
             }
             0
         }
@@ -604,14 +689,26 @@ extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_param: isiz
         WM_LBUTTONUP => {
             let x = (l_param & 0xffff) as i16 as i32;
             let y = ((l_param >> 16) & 0xffff) as i16 as i32;
-            let action = UI.with(|slot| {
-                slot.borrow().as_ref().and_then(|st| {
-                    st.buttons
-                        .iter()
-                        .find(|b| b.rect.contains(x, y))
-                        .map(|b| b.action)
-                })
+            let (had_capture, action) = UI.with(|slot| {
+                let mut guard = slot.borrow_mut();
+                let Some(st) = guard.as_mut() else {
+                    return (false, None);
+                };
+                let pressed = st.pressed.take();
+                let hit = st
+                    .buttons
+                    .iter()
+                    .find(|b| b.rect.contains(x, y))
+                    .map(|b| b.action);
+                let matched = match (pressed, hit) {
+                    (Some(p), Some(h)) if p == h => Some(p),
+                    _ => None,
+                };
+                (pressed.is_some(), matched)
             });
+            if had_capture {
+                unsafe { ReleaseCapture() };
+            }
             if let Some(act) = action {
                 execute_action(hwnd, act);
             }
@@ -626,19 +723,35 @@ extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_param: isiz
             match event {
                 WM_LBUTTONDBLCLK | WM_LBUTTONUP => restore_window(hwnd),
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
-                    UI.with(|slot| {
-                        if let Some(st) = slot.borrow().as_ref() {
-                            if let Some(tray) = &st.tray {
-                                let lim = st.ctx.limiter.config_snapshot();
-                                tray.show_context_menu(
-                                    lim.paused,
-                                    st.ctx.config.mode == RunMode::WinDivert,
-                                    st.ctx.env_mgr.is_mounted(),
-                                    lim.upload_kbps,
-                                );
-                            }
+                    let menu_args = UI.with(|slot| {
+                        let mut guard = slot.borrow_mut();
+                        let st = guard.as_mut()?;
+                        if st.tray.is_none() || st.exiting || st.menu_open {
+                            return None;
                         }
+                        st.menu_open = true;
+                        let lim = st.ctx.limiter.config_snapshot();
+                        Some((
+                            lim.paused,
+                            st.ctx.config.mode == RunMode::WinDivert,
+                            st.ctx.env_mgr.is_mounted(),
+                            lim.upload_kbps,
+                        ))
                     });
+                    if let Some((paused, is_wd, env_mounted, kbps)) = menu_args {
+                        show_context_menu(hwnd, paused, is_wd, env_mounted, kbps);
+                        let should_exit = UI.with(|slot| {
+                            let mut guard = slot.borrow_mut();
+                            let Some(st) = guard.as_mut() else {
+                                return false;
+                            };
+                            st.menu_open = false;
+                            !st.exiting && st.ctx.shutdown.load(Ordering::SeqCst)
+                        });
+                        if should_exit {
+                            begin_exit(hwnd);
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -662,9 +775,16 @@ extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_param: isiz
             0
         }
         WM_CLOSE => {
-            let exiting = UI.with(|s| s.borrow().as_ref().map(|st| st.exiting).unwrap_or(false));
+            let (exiting, has_tray) = UI.with(|s| {
+                s.borrow()
+                    .as_ref()
+                    .map(|st| (st.exiting, st.tray.as_ref().is_some_and(|t| t.is_added())))
+                    .unwrap_or((false, false))
+            });
             if exiting {
                 unsafe { DestroyWindow(hwnd) };
+            } else if !has_tray {
+                begin_exit(hwnd);
             } else {
                 unsafe { ShowWindow(hwnd, SW_HIDE) };
             }
@@ -673,25 +793,32 @@ extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_param: isiz
         WM_QUERYENDSESSION => 1,
         WM_ENDSESSION => {
             if w_param != 0 {
-                UI.with(|slot| {
-                    if let Some(st) = slot.borrow_mut().as_mut() {
+                unsafe {
+                    KillTimer(hwnd, TIMER_REFRESH_ID);
+                }
+                let ctx = UI.with(|slot| {
+                    slot.borrow_mut().as_mut().map(|st| {
                         st.exiting = true;
-                        st.ctx.env_mgr.force_clear_stale();
-                        trigger_shutdown(&st.ctx);
-                    }
+                        Arc::clone(&st.ctx)
+                    })
                 });
+                if let Some(ctx) = ctx {
+                    ctx.env_mgr.force_clear_stale_no_broadcast();
+                    signal_shutdown(&ctx);
+                }
             }
             0
         }
         WM_DESTROY => {
             unsafe {
                 KillTimer(hwnd, TIMER_REFRESH_ID);
+                SendMessageW(hwnd, WM_SETICON, ICON_BIG, 0);
+                SendMessageW(hwnd, WM_SETICON, ICON_SMALL, 0);
             }
-            UI.with(|slot| {
-                if let Some(st) = slot.borrow_mut().as_mut() {
-                    st.tray = None;
-                }
+            let tray = UI.with(|slot| {
+                slot.borrow_mut().as_mut().and_then(|st| st.tray.take())
             });
+            drop(tray);
             unsafe { PostQuitMessage(0) };
             0
         }
@@ -700,6 +827,10 @@ extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_param: isiz
 }
 
 fn restore_window(hwnd: isize) {
+    let exiting = UI.with(|slot| slot.borrow().as_ref().map(|st| st.exiting).unwrap_or(true));
+    if exiting {
+        return;
+    }
     unsafe {
         ShowWindow(hwnd, SW_RESTORE);
         SetForegroundWindow(hwnd);
@@ -721,19 +852,27 @@ fn execute_action(hwnd: isize, action: ButtonAction) {
             });
         }
         ButtonAction::ToggleEnv => {
-            UI.with(|slot| {
-                if let Some(st) = slot.borrow_mut().as_mut() {
+            let ctx = UI.with(|slot| {
+                slot.borrow().as_ref().and_then(|st| {
                     if st.ctx.config.mode == RunMode::WinDivert {
-                        return;
-                    }
-                    let res = if st.ctx.env_mgr.is_mounted() {
-                        st.ctx.env_mgr.unmount()
+                        None
                     } else {
-                        st.ctx.env_mgr.mount()
-                    };
-                    st.last_env_notice = res.err();
-                }
+                        Some(Arc::clone(&st.ctx))
+                    }
+                })
             });
+            if let Some(ctx) = ctx {
+                let res = if ctx.env_mgr.is_mounted() {
+                    ctx.env_mgr.unmount()
+                } else {
+                    ctx.env_mgr.mount()
+                };
+                UI.with(|slot| {
+                    if let Some(st) = slot.borrow_mut().as_mut() {
+                        st.last_env_notice = res.err();
+                    }
+                });
+            }
         }
         ButtonAction::HideToTray => {
             unsafe { ShowWindow(hwnd, SW_HIDE) };
@@ -757,42 +896,94 @@ fn execute_action(hwnd: isize, action: ButtonAction) {
 }
 
 fn begin_exit(hwnd: isize) {
-    let already_exiting = UI.with(|slot| {
-        if let Some(st) = slot.borrow_mut().as_mut() {
-            if st.exiting {
-                return true;
-            }
-            st.exiting = true;
-            unsafe { ShowWindow(hwnd, SW_HIDE) };
-            st.ctx.env_mgr.force_clear_stale();
-            trigger_shutdown(&st.ctx);
+    let ctx = UI.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let st = guard.as_mut()?;
+        if st.exiting {
+            return None;
         }
-        false
+        st.exiting = true;
+        Some(Arc::clone(&st.ctx))
     });
-    if !already_exiting {
+    if let Some(ctx) = ctx {
+        unsafe {
+            KillTimer(hwnd, TIMER_REFRESH_ID);
+            EndMenu();
+            ShowWindow(hwnd, SW_HIDE);
+        }
+        signal_shutdown(&ctx);
         unsafe { DestroyWindow(hwnd) };
     }
 }
 
-fn refresh_tray_tooltip() {
-    UI.with(|slot| {
+fn format_tray_tip(paused: bool, up_bps: u64, dl_bps: u64, active_tunnels: usize) -> String {
+    let state_text = if paused { "已暫停" } else { "運行中" };
+    format!(
+        "NetRamp {state_text} | ↑{} ↓{} | {active_tunnels} 連線",
+        format_rate_bps(up_bps),
+        format_rate_bps(dl_bps),
+    )
+}
+
+fn re_add_tray() {
+    let info = UI.with(|slot| {
         let mut guard = slot.borrow_mut();
-        let Some(st) = guard.as_mut() else {
-            return;
-        };
-        let snap = st.ctx.stats.snapshot();
-        let lim = st.ctx.limiter.config_snapshot();
-        let state_text = if lim.paused { "已暫停" } else { "運行中" };
-        let tip = format!(
-            "NetRamp {state_text} | ↑{} ↓{} | {} 連線",
-            format_rate_bps(snap.current_upload_bps),
-            format_rate_bps(snap.current_download_bps),
-            snap.active_tunnels
-        );
-        if let Some(tray) = st.tray.as_mut() {
-            tray.update(lim.paused, &tip);
+        let st = guard.as_mut()?;
+        if st.exiting {
+            return None;
         }
+        let (up, dl, tunnels) = st.ctx.stats.brief_snapshot();
+        let paused = st.ctx.limiter.config_snapshot().paused;
+        let tip = format_tray_tip(paused, up, dl, tunnels);
+        let tray = st.tray.take()?;
+        Some((tray, paused, up, dl, tunnels, tip))
     });
+    if let Some((mut tray, paused, up, dl, tunnels, tip)) = info {
+        let ok = tray.re_add(paused, &tip);
+        UI.with(|slot| {
+            if let Some(st) = slot.borrow_mut().as_mut() {
+                if ok {
+                    st.last_tip_raw = Some((paused, up, dl, tunnels));
+                    st.last_tip_text = Some(tip);
+                } else {
+                    st.last_tip_raw = None;
+                    st.last_tip_text = None;
+                }
+                st.tray = Some(tray);
+            }
+        });
+    }
+}
+
+fn refresh_tray_tooltip() {
+    let update = UI.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let st = guard.as_mut()?;
+        let (up, dl, tunnels) = st.ctx.stats.brief_snapshot();
+        let paused = st.ctx.limiter.config_snapshot().paused;
+        let raw = (paused, up, dl, tunnels);
+        if st.last_tip_raw == Some(raw) {
+            return None;
+        }
+        let tip = format_tray_tip(paused, up, dl, tunnels);
+        if st.last_tip_text.as_deref() == Some(tip.as_str()) {
+            st.last_tip_raw = Some(raw);
+            return None;
+        }
+        let tray = st.tray.as_ref()?;
+        tray.prepare_update(paused, &tip)
+            .map(|upd| (upd, raw, tip))
+    });
+    if let Some((upd, raw, tip)) = update {
+        if upd.send() {
+            UI.with(|slot| {
+                if let Some(st) = slot.borrow_mut().as_mut() {
+                    st.last_tip_raw = Some(raw);
+                    st.last_tip_text = Some(tip);
+                }
+            });
+        }
+    }
 }
 
 fn scale(px: i32, dpi: u32) -> i32 {
@@ -833,17 +1024,33 @@ fn draw_round_card(hdc: isize, rect: Rect, fill: u32, border: u32, radius: i32) 
     unsafe {
         let pen = CreatePen(PS_SOLID, 1, border);
         let br = CreateSolidBrush(fill);
+        if pen == 0 || br == 0 {
+            if pen != 0 {
+                DeleteObject(pen);
+            }
+            if br != 0 {
+                DeleteObject(br);
+            }
+            return;
+        }
         let old_pen = SelectObject(hdc, pen);
         let old_br = SelectObject(hdc, br);
         RoundRect(hdc, rect.left, rect.top, rect.right, rect.bottom, radius, radius);
-        SelectObject(hdc, old_pen);
-        SelectObject(hdc, old_br);
+        if old_pen != 0 && old_pen != -1 {
+            SelectObject(hdc, old_pen);
+        }
+        if old_br != 0 && old_br != -1 {
+            SelectObject(hdc, old_br);
+        }
         DeleteObject(pen);
         DeleteObject(br);
     }
 }
 
 fn draw_text(hdc: isize, mut rect: Rect, text: &str, color: u32, flags: u32) {
+    if text.is_empty() {
+        return;
+    }
     let w = wide(text);
     unsafe {
         SetTextColor(hdc, color);
@@ -858,6 +1065,15 @@ fn draw_line(hdc: isize, x1: i32, y1: i32, x2: i32, y2: i32) {
     }
 }
 
+fn select_font(hdc: isize, font: isize, saved: &mut isize) {
+    if font != 0 {
+        let prev = unsafe { SelectObject(hdc, font) };
+        if *saved == 0 && prev != 0 && prev != -1 {
+            *saved = prev;
+        }
+    }
+}
+
 fn paint_window(hwnd: isize) {
     let mut ps = PaintStruct {
         hdc: 0,
@@ -868,6 +1084,9 @@ fn paint_window(hwnd: isize) {
         rgb_reserved: [0; 32],
     };
     let screen_dc = unsafe { BeginPaint(hwnd, &mut ps) };
+    if screen_dc == 0 {
+        return;
+    }
     let mut client = Rect::new(0, 0, 0, 0);
     unsafe { GetClientRect(hwnd, &mut client) };
     let width = client.right - client.left;
@@ -878,15 +1097,32 @@ fn paint_window(hwnd: isize) {
     }
 
     let mem_dc = unsafe { CreateCompatibleDC(screen_dc) };
+    if mem_dc == 0 {
+        unsafe { EndPaint(hwnd, &ps) };
+        return;
+    }
     let bmp = unsafe { CreateCompatibleBitmap(screen_dc, width, height) };
+    if bmp == 0 {
+        unsafe {
+            DeleteDC(mem_dc);
+            EndPaint(hwnd, &ps);
+        }
+        return;
+    }
     let old_bmp = unsafe { SelectObject(mem_dc, bmp) };
+    if old_bmp == 0 || old_bmp == -1 {
+        unsafe {
+            DeleteObject(bmp);
+            DeleteDC(mem_dc);
+            EndPaint(hwnd, &ps);
+        }
+        return;
+    }
     unsafe { SetBkMode(mem_dc, TRANSPARENT_BK) };
 
-    UI.with(|slot| {
-        let mut guard = slot.borrow_mut();
-        let Some(st) = guard.as_mut() else {
-            return;
-        };
+    let input = UI.with(|slot| {
+        let guard = slot.borrow();
+        let st = guard.as_ref()?;
         let dpi = st.dpi;
         let snap = st.ctx.stats.snapshot();
         let lim = st.ctx.limiter.config_snapshot();
@@ -907,7 +1143,35 @@ fn paint_window(hwnd: isize) {
         let hovered = st.hovered;
         let mouse_pos = st.mouse_pos;
         let env_err = st.last_env_notice.clone();
+        Some((
+            dpi,
+            snap,
+            lim.upload_kbps,
+            lim.paused,
+            is_wd,
+            env_mounted,
+            lim.queued_waiters + gate_waiting + wd_queued,
+            listen_str,
+            hovered,
+            mouse_pos,
+            env_err,
+        ))
+    });
 
+    if let Some((
+        dpi,
+        snap,
+        cap_kbps,
+        paused,
+        is_wd,
+        env_mounted,
+        waiting_total,
+        listen_str,
+        hovered,
+        mouse_pos,
+        env_err,
+    )) = input
+    {
         let mut buttons = Vec::with_capacity(10);
         let mut upload_plot = None;
         let mut freq_plot = None;
@@ -917,11 +1181,11 @@ fn paint_window(hwnd: isize) {
             height,
             dpi,
             &snap,
-            lim.upload_kbps,
-            lim.paused,
+            cap_kbps,
+            paused,
             is_wd,
             env_mounted,
-            lim.queued_waiters + gate_waiting + wd_queued,
+            waiting_total,
             &listen_str,
             hovered,
             mouse_pos,
@@ -930,10 +1194,20 @@ fn paint_window(hwnd: isize) {
             &mut upload_plot,
             &mut freq_plot,
         );
-        st.buttons = buttons;
-        st.upload_plot = upload_plot;
-        st.freq_plot = freq_plot;
-    });
+        UI.with(|slot| {
+            if let Some(st) = slot.borrow_mut().as_mut() {
+                st.hovered = st.mouse_pos.and_then(|(mx, my)| {
+                    buttons
+                        .iter()
+                        .find(|b| b.rect.contains(mx, my))
+                        .map(|b| b.action)
+                });
+                st.buttons = buttons;
+                st.upload_plot = upload_plot;
+                st.freq_plot = freq_plot;
+            }
+        });
+    }
 
     unsafe {
         BitBlt(screen_dc, 0, 0, width, height, mem_dc, 0, 0, SRCCOPY);
@@ -968,7 +1242,7 @@ fn render_dashboard(
     let pad = s(14);
     let gap = s(10);
     let radius = s(8);
-    let inner_w = width - pad * 2;
+    let inner_w = (width - pad * 2).max(0);
 
     fill_rect_color(hdc, Rect::new(0, 0, width, height), C_BG);
 
@@ -980,7 +1254,8 @@ fn render_dashboard(
 
     let y_head = pad;
     let head_h = s(40);
-    let old_font = unsafe { SelectObject(hdc, f_title) };
+    let mut old_font: isize = 0;
+    select_font(hdc, f_title, &mut old_font);
     draw_text(
         hdc,
         Rect::new(pad, y_head, s(95), head_h),
@@ -989,7 +1264,7 @@ fn render_dashboard(
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
     );
 
-    unsafe { SelectObject(hdc, f_semi) };
+    select_font(hdc, f_semi, &mut old_font);
     let status_pill = Rect::new(pad + s(86), y_head + s(8), s(64), s(24));
     draw_round_card(
         hdc,
@@ -1095,7 +1370,7 @@ fn render_dashboard(
     let cap_str = if cap_kbps == 0 {
         "不限".to_string()
     } else {
-        format_rate_bps(cap_kbps * 1000 / 8)
+        format_rate_bps(cap_kbps.saturating_mul(125))
     };
     let kpis = [
         ("上傳", format_rate_bps(snap.current_upload_bps), C_AGY, s(96)),
@@ -1161,9 +1436,9 @@ fn render_dashboard(
 
     let y_cards = y_bar + bar_h + gap;
     let card_h = s(86);
-    let card_w = (inner_w - gap * 3) / 4;
+    let card_w = ((inner_w - gap * 3) / 4).max(0);
     let cap_bps = if cap_kbps > 0 {
-        (cap_kbps * 1000 / 8).max(1)
+        cap_kbps.saturating_mul(125).max(1)
     } else {
         375_000
     };
@@ -1228,8 +1503,8 @@ fn render_dashboard(
 
     let y_charts = y_cards + card_h + gap;
     let chart_h = s(174);
-    let left_w = ((inner_w - gap) as f64 * 0.67).round() as i32;
-    let right_w = inner_w - gap - left_w;
+    let left_w = ((inner_w - gap).max(0) as f64 * 0.67).round() as i32;
+    let right_w = (inner_w - gap - left_w).max(0);
     let left_chart = Rect::new(pad, y_charts, left_w, chart_h);
     let right_chart = Rect::new(pad + left_w + gap, y_charts, right_w, chart_h);
 
@@ -1257,7 +1532,7 @@ fn render_dashboard(
 
     let y_foot = height - s(26);
     let y_table = y_charts + chart_h + gap;
-    let table_h = (y_foot - s(6) - y_table).max(s(90));
+    let table_h = (y_foot - s(6) - y_table).max(0);
     draw_targets_table(
         hdc,
         Rect::new(pad, y_table, inner_w, table_h),
@@ -1297,12 +1572,24 @@ fn render_dashboard(
     );
 
     unsafe {
-        SelectObject(hdc, old_font);
-        DeleteObject(f_title);
-        DeleteObject(f_kpi);
-        DeleteObject(f_body);
-        DeleteObject(f_semi);
-        DeleteObject(f_small);
+        if old_font != 0 {
+            SelectObject(hdc, old_font);
+        }
+        if f_title != 0 {
+            DeleteObject(f_title);
+        }
+        if f_kpi != 0 {
+            DeleteObject(f_kpi);
+        }
+        if f_body != 0 {
+            DeleteObject(f_body);
+        }
+        if f_semi != 0 {
+            DeleteObject(f_semi);
+        }
+        if f_small != 0 {
+            DeleteObject(f_small);
+        }
     }
 }
 
@@ -1446,7 +1733,7 @@ fn draw_upload_chart(
 
     let mut max_kbps = (cap_kbps as f64) * 1.15;
     for sample in &snap.history {
-        let total_bps: u64 = sample.upload_bps.iter().sum();
+        let total_bps: u64 = sample.upload_bps.iter().copied().fold(0u64, u64::saturating_add);
         let total_kbps = (total_bps as f64) * 8.0 / 1000.0;
         if total_kbps > max_kbps {
             max_kbps = total_kbps;
@@ -1506,7 +1793,7 @@ fn draw_upload_chart(
                 DeleteObject(pen);
             }
         };
-        draw_series(C_TOTAL, 1, &|h| h.upload_bps.iter().sum());
+        draw_series(C_TOTAL, 1, &|h| h.upload_bps.iter().copied().fold(0u64, u64::saturating_add));
         draw_series(C_OTHER, 1, &|h| h.upload_bps[3]);
         draw_series(C_CODEX, 2, &|h| h.upload_bps[2]);
         draw_series(C_CLAUDE, 2, &|h| h.upload_bps[1]);
@@ -1527,7 +1814,7 @@ fn draw_upload_chart(
                 }
                 let sample = &snap.history[idx];
                 let to_kbps = |bps: u64| (bps as f64) * 8.0 / 1000.0;
-                let total_bps: u64 = sample.upload_bps.iter().sum();
+                let total_bps: u64 = sample.upload_bps.iter().copied().fold(0u64, u64::saturating_add);
                 let ms_sz = s(6);
                 let ms_half = ms_sz / 2;
                 for (bps, col) in [
@@ -1622,7 +1909,7 @@ fn draw_freq_chart(
     let slice = &snap.history[start_idx..];
     let mut max_req = 4u64;
     for h in slice {
-        let sum: u64 = h.reqs.iter().sum();
+        let sum: u64 = h.reqs.iter().copied().fold(0u64, u64::saturating_add);
         if sum > max_req {
             max_req = sum;
         }
@@ -1630,14 +1917,18 @@ fn draw_freq_chart(
 
     let n = slice.len().max(1);
     let slot_w = plot_w as f64 / n as f64;
-    let hover_idx = mouse_pos.and_then(|(mx, my)| {
-        if plot_rect.contains(mx, my) {
-            let idx = ((mx - plot_l) as f64 / slot_w).floor() as isize;
-            Some(idx.clamp(0, (n - 1) as isize) as usize)
-        } else {
-            None
-        }
-    });
+    let hover_idx = if slice.is_empty() {
+        None
+    } else {
+        mouse_pos.and_then(|(mx, my)| {
+            if plot_rect.contains(mx, my) {
+                let idx = ((mx - plot_l) as f64 / slot_w).floor() as isize;
+                Some(idx.clamp(0, (n - 1) as isize) as usize)
+            } else {
+                None
+            }
+        })
+    };
 
     if let Some(hi) = hover_idx {
         let hx = plot_l + (hi as f64 * slot_w).round() as i32;
@@ -1651,7 +1942,11 @@ fn draw_freq_chart(
     for step in 0..=2 {
         let gy = plot_t + (plot_h * step) / 2;
         draw_line(hdc, plot_l, gy, plot_r, gy);
-        let val = (max_req * (2 - step as u64)) / 2;
+        let val = match step {
+            0 => max_req,
+            1 => max_req / 2,
+            _ => 0,
+        };
         draw_text(
             hdc,
             Rect::new(card.left + s(4), gy - s(8), s(24), s(16)),
@@ -1692,7 +1987,7 @@ fn draw_freq_chart(
         } else {
             format!("-{ago}s")
         };
-        let total: u64 = sample.reqs.iter().sum();
+        let total: u64 = sample.reqs.iter().copied().fold(0u64, u64::saturating_add);
         let rows = [
             ("合計", format!("{total} 次"), C_TOTAL),
             ("AGY", format!("{} 次", sample.reqs[0]), C_AGY),
@@ -1775,7 +2070,7 @@ fn draw_targets_table(
         DeleteObject(line_pen);
     }
 
-    let row_h = s(22);
+    let row_h = s(22).max(1);
     let start_y = head_y + head_h + s(5);
     let max_rows = ((card.bottom - s(6) - start_y) / row_h).max(0) as usize;
 
@@ -1808,7 +2103,7 @@ fn draw_targets_table(
         };
         let status_col = if t.bypass {
             C_DIM
-        } else if t.current_upload_bps > 0 {
+        } else if t.current_upload_bps > 0 || t.current_download_bps > 0 {
             C_AGY
         } else if t.active_tunnels > 0 {
             C_GREEN

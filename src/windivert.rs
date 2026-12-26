@@ -1,18 +1,18 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_void, CString};
-#[cfg(any(feature = "portable", test))]
 use std::fs;
 use std::net::IpAddr;
-#[cfg(any(feature = "portable", test))]
-use std::path::Path;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::config::{kbps_to_bps, resolve_burst_bytes, Config};
-use crate::net_util::{is_private_ip, refill_tokens, wide};
+use crate::net_util::{
+    is_private_ip, lock_unpoison, refill_tokens, wait_timeout_unpoison, wait_unpoison,
+};
 use crate::packet::{extract_tls_sni, parse_ip_packet};
 use crate::proc_lookup::{AiGroup, ClientIdentity, ProcessClassifier};
 use crate::stats::Stats;
@@ -25,20 +25,34 @@ const WINDIVERT_PARAM_QUEUE_SIZE: i32 = 2;
 const WINDIVERT_SHUTDOWN_RECV: i32 = 0x1;
 const WINDIVERT_SHUTDOWN_BOTH: i32 = 0x3;
 const INVALID_HANDLE_VALUE: isize = -1;
+const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+const MOVEFILE_REPLACE_EXISTING: u32 = 0x0001;
+const MOVEFILE_WRITE_THROUGH: u32 = 0x0008;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_INVALID_HANDLE: u32 = 6;
+const ERROR_NO_DATA: u32 = 232;
+const ERROR_OPERATION_ABORTED: u32 = 995;
 
 pub const OUTBOUND_FILTER: &str = "outbound and not loopback and (ip or ipv6) and ((tcp and tcp.PayloadLength > 0) or (udp and udp.DstPort != 53 and udp.DstPort != 123))";
 pub const INBOUND_SNIFF_FILTER: &str = "inbound and not loopback and (ip or ipv6) and ((tcp and tcp.PayloadLength > 0) or udp)";
 
 const MAX_PACKET_BYTES: usize = 65535 + 40;
 const INTERACTIVE_PAYLOAD_MAX: usize = 320;
+const INTERACTIVE_FAST_PACKET_MAX: usize = 2048;
 const FLOW_FAST_TRACK_BYTES: u64 = 16 * 1024;
 const MAX_INTERACTIVE_STREAK: u32 = 4;
+const MAX_INTERACTIVE_BYTES: usize = 256 * 1024;
 const MAX_LANE_BYTES: usize = 256 * 1024;
 const MAX_BULK_AGE: Duration = Duration::from_millis(350);
 const FLOW_IDLE_EXPIRE: Duration = Duration::from_secs(60);
-const OTHER_RECHECK_TTL: Duration = Duration::from_secs(30);
-const MAX_SNI_ENTRIES: usize = 1024;
+const OTHER_RECHECK_TTL: Duration = Duration::from_secs(5);
 const MAX_TRACKED_FLOWS: usize = 2048;
+const PRUNE_INTERVAL: Duration = Duration::from_secs(5);
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(not(target_arch = "x86_64"))]
+compile_error!("WinDivert integration targets x86_64 Windows");
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -48,6 +62,11 @@ struct WinDivertAddress {
     reserved2: u32,
     data: [u8; 64],
 }
+
+const _: () = assert!(
+    std::mem::size_of::<WinDivertAddress>() == 80
+        && std::mem::align_of::<WinDivertAddress>() == 8
+);
 
 impl Default for WinDivertAddress {
     fn default() -> Self {
@@ -70,9 +89,23 @@ type FnCompileFilter = unsafe extern "system" fn(*const c_char, i32, *mut c_char
 
 #[link(name = "kernel32")]
 extern "system" {
-    fn LoadLibraryW(lp_lib_file_name: *const u16) -> isize;
+    fn LoadLibraryExW(lp_lib_file_name: *const u16, h_file: isize, dw_flags: u32) -> isize;
+    fn FreeLibrary(h_lib_module: isize) -> i32;
     fn GetProcAddress(h_module: isize, lp_proc_name: *const c_char) -> isize;
     fn GetLastError() -> u32;
+    fn MoveFileExW(existing: *const u16, new_file: *const u16, flags: u32) -> i32;
+}
+
+struct ModuleGuard(isize);
+
+impl Drop for ModuleGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                FreeLibrary(self.0);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -91,39 +124,64 @@ const EMBEDDED_WINDIVERT_DLL: &[u8] = include_bytes!("../vendor/windivert/x64/Wi
 #[cfg(feature = "portable")]
 const EMBEDDED_WINDIVERT_SYS: &[u8] = include_bytes!("../vendor/windivert/x64/WinDivert64.sys");
 
+fn wide_os(path: &Path) -> Vec<u16> {
+    path.as_os_str()
+        .encode_wide()
+        .filter(|&c| c != 0)
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+fn load_library_restricted(path: &Path) -> Result<isize, u32> {
+    let w = wide_os(path);
+    let h = unsafe {
+        LoadLibraryExW(
+            w.as_ptr(),
+            0,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    };
+    if h == 0 {
+        Err(unsafe { GetLastError() })
+    } else {
+        Ok(h)
+    }
+}
+
 impl WinDivertApi {
-    fn load() -> Result<Self, String> {
-        let mut hmod = 0isize;
+    fn load() -> Result<(Self, ModuleGuard), String> {
         #[cfg(feature = "portable")]
-        {
-            if let Ok(dll_path) = extract_embedded_driver() {
-                let w = wide(&dll_path.to_string_lossy());
-                hmod = unsafe { LoadLibraryW(w.as_ptr()) };
-            }
-        }
-        if hmod == 0 {
-            let candidates = dll_candidates();
-            for path in &candidates {
-                if !path.exists() {
-                    continue;
+        let hmod = {
+            let dll_path = extract_embedded_driver()?;
+            load_library_restricted(&dll_path)
+                .map_err(|code| format!("{}: LoadLibraryExW error {code}", dll_path.display()))?
+        };
+        #[cfg(not(feature = "portable"))]
+        let hmod = {
+            let mut loaded = 0isize;
+            let mut errors: Vec<String> = Vec::new();
+            for path in dll_candidates() {
+                match load_library_restricted(&path) {
+                    Ok(h) => {
+                        loaded = h;
+                        break;
+                    }
+                    Err(code) => errors.push(format!("{}: error {code}", path.display())),
                 }
-                let w = wide(&path.to_string_lossy());
-                let h = unsafe { LoadLibraryW(w.as_ptr()) };
-                if h != 0 {
-                    hmod = h;
-                    break;
-                }
             }
-        }
-        if hmod == 0 {
-            let w = wide("WinDivert.dll");
-            hmod = unsafe { LoadLibraryW(w.as_ptr()) };
-        }
-        if hmod == 0 {
-            return Err("找不到 WinDivert.dll 或 WinDivert64.sys".to_string());
-        }
-        unsafe {
-            Ok(Self {
+            if loaded == 0 {
+                let detail = if errors.is_empty() {
+                    "無可用候選路徑".to_string()
+                } else {
+                    errors.join("; ")
+                };
+                return Err(format!("找不到或無法載入 WinDivert.dll ({detail})"));
+            }
+            loaded
+        };
+        let guard = ModuleGuard(hmod);
+        let api = unsafe {
+            Self {
                 open: std::mem::transmute(get_proc(hmod, "WinDivertOpen")?),
                 recv: std::mem::transmute(get_proc(hmod, "WinDivertRecv")?),
                 send: std::mem::transmute(get_proc(hmod, "WinDivertSend")?),
@@ -131,8 +189,9 @@ impl WinDivertApi {
                 close: std::mem::transmute(get_proc(hmod, "WinDivertClose")?),
                 set_param: std::mem::transmute(get_proc(hmod, "WinDivertSetParam")?),
                 compile_filter: std::mem::transmute(get_proc(hmod, "WinDivertHelperCompileFilter")?),
-            })
-        }
+            }
+        };
+        Ok((api, guard))
     }
 
     fn check_filter(&self, filter: &str) -> Result<(), String> {
@@ -162,7 +221,7 @@ impl WinDivertApi {
 }
 
 fn get_proc(hmod: isize, name: &str) -> Result<isize, String> {
-    let cname = CString::new(name).unwrap();
+    let cname = CString::new(name).map_err(|_| format!("invalid export name: {name}"))?;
     let p = unsafe { GetProcAddress(hmod, cname.as_ptr()) };
     if p == 0 {
         return Err(format!("missing WinDivert export: {name}"));
@@ -170,7 +229,7 @@ fn get_proc(hmod: isize, name: &str) -> Result<isize, String> {
     Ok(p)
 }
 
-#[cfg(any(feature = "portable", test))]
+#[cfg(test)]
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
@@ -180,21 +239,45 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
     hash
 }
 
-#[cfg(any(feature = "portable", test))]
 pub fn ensure_file_bytes(path: &Path, expected: &[u8]) -> Result<(), String> {
     if let Ok(existing) = fs::read(path) {
-        if existing.len() == expected.len() && fnv1a64(&existing) == fnv1a64(expected) {
+        if existing == expected {
             return Ok(());
         }
     }
-    fs::write(path, expected).map_err(|e| format!("寫入 {} 失敗: {e}", path.display()))
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+    {
+        use std::io::Write;
+        let mut f = fs::File::create(&tmp)
+            .map_err(|e| format!("建立暫存檔 {} 失敗: {e}", tmp.display()))?;
+        f.write_all(expected)
+            .map_err(|e| format!("寫入暫存檔 {} 失敗: {e}", tmp.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("同步暫存檔 {} 失敗: {e}", tmp.display()))?;
+    }
+    let src_w = wide_os(&tmp);
+    let dst_w = wide_os(path);
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        let code = unsafe { GetLastError() };
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("替換 {} 失敗 (錯誤碼 {code})", path.display()));
+    }
+    Ok(())
 }
 
 #[cfg(feature = "portable")]
 fn extract_embedded_driver() -> Result<PathBuf, String> {
-    let base = std::env::var_os("LOCALAPPDATA")
+    let base = std::env::var_os("ProgramFiles")
         .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+        .ok_or_else(|| "找不到 ProgramFiles 環境變數".to_string())?;
     let dir = base.join("NetRamp").join("driver").join("2.2.2");
     fs::create_dir_all(&dir).map_err(|e| format!("建立驅動目錄失敗: {e}"))?;
     let dll_path = dir.join("WinDivert.dll");
@@ -204,19 +287,24 @@ fn extract_embedded_driver() -> Result<PathBuf, String> {
     Ok(dll_path)
 }
 
+#[cfg(not(feature = "portable"))]
 fn dll_candidates() -> Vec<PathBuf> {
     let mut list = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             list.push(dir.join("WinDivert.dll"));
-            if let Some(p1) = dir.parent() {
-                if let Some(p2) = p1.parent() {
-                    list.push(p2.join("vendor\\windivert\\x64\\WinDivert.dll"));
-                }
-            }
         }
     }
-    list.push(PathBuf::from("C:\\Users\\botsz\\Desktop\\NetRamp\\vendor\\windivert\\x64\\WinDivert.dll"));
+    #[cfg(test)]
+    {
+        list.push(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("vendor")
+                .join("windivert")
+                .join("x64")
+                .join("WinDivert.dll"),
+        );
+    }
     list
 }
 
@@ -253,7 +341,7 @@ pub fn verify_lso_debt_cap() {
 
 #[cfg(test)]
 pub fn verify_filters_with_dll() -> Result<(), String> {
-    let api = WinDivertApi::load()?;
+    let (api, _mod_guard) = WinDivertApi::load()?;
     api.check_filter(OUTBOUND_FILTER)?;
     api.check_filter(INBOUND_SNIFF_FILTER)?;
     Ok(())
@@ -263,6 +351,7 @@ pub fn verify_filters_with_dll() -> Result<(), String> {
 struct FlowKey {
     is_tcp: bool,
     is_v6: bool,
+    local_ip: IpAddr,
     local_port: u16,
     remote_ip: IpAddr,
     remote_port: u16,
@@ -271,6 +360,7 @@ struct FlowKey {
 struct FlowMeta {
     identity: ClientIdentity,
     target_label: String,
+    has_sni: bool,
     bytes_sent: u64,
     id_checked: Instant,
     last_seen: Instant,
@@ -278,7 +368,6 @@ struct FlowMeta {
 
 struct FlowTracker {
     flows: HashMap<FlowKey, FlowMeta>,
-    sni_cache: HashMap<(IpAddr, u16), String>,
     last_prune: Instant,
 }
 
@@ -286,94 +375,130 @@ impl FlowTracker {
     fn new() -> Self {
         Self {
             flows: HashMap::new(),
-            sni_cache: HashMap::new(),
             last_prune: Instant::now(),
         }
     }
 
     fn resolve_outbound(
-        &mut self,
+        flows: &Mutex<FlowTracker>,
         key: FlowKey,
         payload: &[u8],
         classifier: &ProcessClassifier,
         stats: &Stats,
     ) -> (ClientIdentity, String, bool) {
         let now = Instant::now();
-        if let Some(sni) = extract_tls_sni(payload) {
-            if self.sni_cache.len() >= MAX_SNI_ENTRIES {
-                self.sni_cache.clear();
-            }
-            self.sni_cache.insert((key.remote_ip, key.remote_port), sni);
-        }
-        let sni_label = self
-            .sni_cache
-            .get(&(key.remote_ip, key.remote_port))
-            .map(|h| format!("{h}:{}", key.remote_port));
-        let is_new = !self.flows.contains_key(&key);
-        if is_new && self.flows.len() >= MAX_TRACKED_FLOWS {
-            self.prune(now, stats);
-        }
-        let entry = if is_new {
-            let identity =
-                classifier.identify_socket(key.is_tcp, key.is_v6, key.local_port, key.remote_port);
-            let target_label =
-                sni_label.unwrap_or_else(|| format!("{}:{}", key.remote_ip, key.remote_port));
-            if identity.group != AiGroup::Other {
-                stats.on_connection_start(identity.group, &identity.exe_name, &target_label, false);
-            }
-            self.flows.insert(
-                key,
-                FlowMeta {
-                    identity,
-                    target_label,
-                    bytes_sent: 0,
-                    id_checked: now,
-                    last_seen: now,
-                },
-            );
-            self.flows.get_mut(&key).unwrap()
-        } else {
-            let meta = self.flows.get_mut(&key).unwrap();
-            if now.saturating_duration_since(meta.id_checked) >= OTHER_RECHECK_TTL
-                && meta.identity.group == AiGroup::Other
-            {
-                let id = classifier.identify_socket(
-                    key.is_tcp,
-                    key.is_v6,
-                    key.local_port,
-                    key.remote_port,
-                );
-                if id.group != AiGroup::Other {
-                    meta.identity = id;
-                    stats.on_connection_start(
-                        meta.identity.group,
-                        &meta.identity.exe_name,
-                        &meta.target_label,
-                        false,
-                    );
+        let pkt_sni = extract_tls_sni(payload);
+        let needs_lookup = {
+            let mut ft = lock_unpoison(flows);
+            if let Some(meta) = ft.flows.get_mut(&key) {
+                if pkt_sni.is_some() {
+                    meta.bytes_sent = 0;
+                    Some(Some((meta.identity.group, meta.target_label.clone())))
+                } else if meta.identity.group == AiGroup::Other
+                    && now.saturating_duration_since(meta.id_checked) >= OTHER_RECHECK_TTL
+                {
+                    meta.id_checked = now;
+                    Some(None)
+                } else {
+                    meta.last_seen = now;
+                    let is_fast = meta.bytes_sent < FLOW_FAST_TRACK_BYTES;
+                    meta.bytes_sent = meta.bytes_sent.saturating_add(payload.len() as u64);
+                    let res = (meta.identity.clone(), meta.target_label.clone(), is_fast);
+                    if now.saturating_duration_since(ft.last_prune) >= PRUNE_INTERVAL {
+                        let evicted = ft.collect_pruned(now);
+                        drop(ft);
+                        for (_, g, label) in evicted {
+                            if g != AiGroup::Other {
+                                stats.on_connection_end(g, &label);
+                            }
+                        }
+                    }
+                    return res;
                 }
-                meta.id_checked = now;
+            } else {
+                Some(None)
             }
-            if let Some(lbl) = sni_label {
-                if meta.target_label != lbl && meta.identity.group != AiGroup::Other {
-                    stats.on_connection_end(meta.identity.group, &meta.target_label);
-                    stats.on_connection_start(
-                        meta.identity.group,
-                        &meta.identity.exe_name,
-                        &lbl,
-                        false,
-                    );
-                    meta.target_label = lbl;
-                }
-            }
-            meta.last_seen = now;
-            meta
         };
-        let is_fast = entry.bytes_sent < FLOW_FAST_TRACK_BYTES;
-        entry.bytes_sent = entry.bytes_sent.saturating_add(payload.len() as u64);
-        let result = (entry.identity.clone(), entry.target_label.clone(), is_fast);
-        if now.saturating_duration_since(self.last_prune) >= Duration::from_secs(5) {
-            self.prune(now, stats);
+        let prev_to_end = needs_lookup.flatten();
+        let identity =
+            classifier.identify_socket(key.is_tcp, key.local_ip, key.local_port, key.remote_ip, key.remote_port);
+        let mut to_end: Vec<(AiGroup, String)> = Vec::new();
+        let mut to_start: Option<(AiGroup, String, String)> = None;
+        let result = {
+            let mut ft = lock_unpoison(flows);
+            if let Some((old_g, old_lbl)) = prev_to_end {
+                if old_g != AiGroup::Other {
+                    to_end.push((old_g, old_lbl));
+                }
+                ft.flows.remove(&key);
+            }
+            if !ft.flows.contains_key(&key) && ft.flows.len() >= MAX_TRACKED_FLOWS {
+                let evicted = ft.collect_pruned(now);
+                for (_, g, label) in evicted {
+                    if g != AiGroup::Other {
+                        to_end.push((g, label));
+                    }
+                }
+                if ft.flows.len() >= MAX_TRACKED_FLOWS {
+                    if let Some((ev_k, ev_g, ev_lbl)) = ft.pick_oldest_eviction() {
+                        ft.flows.remove(&ev_k);
+                        if ev_g != AiGroup::Other {
+                            to_end.push((ev_g, ev_lbl));
+                        }
+                    }
+                }
+            }
+            let entry = match ft.flows.get_mut(&key) {
+                Some(meta) => {
+                    if meta.identity.group == AiGroup::Other && identity.group != AiGroup::Other {
+                        meta.identity = identity;
+                        to_start = Some((
+                            meta.identity.group,
+                            meta.identity.exe_name.clone(),
+                            meta.target_label.clone(),
+                        ));
+                    }
+                    if !meta.has_sni {
+                        if let Some(ref sni) = pkt_sni {
+                            meta.target_label = format!("{sni}:{}", key.remote_port);
+                            meta.has_sni = true;
+                        }
+                    }
+                    meta.id_checked = now;
+                    meta.last_seen = now;
+                    meta
+                }
+                None => {
+                    let has_sni = pkt_sni.is_some();
+                    let target_label = pkt_sni
+                        .map(|h| format!("{h}:{}", key.remote_port))
+                        .unwrap_or_else(|| format!("{}:{}", key.remote_ip, key.remote_port));
+                    if identity.group != AiGroup::Other {
+                        to_start = Some((
+                            identity.group,
+                            identity.exe_name.clone(),
+                            target_label.clone(),
+                        ));
+                    }
+                    ft.flows.entry(key).or_insert(FlowMeta {
+                        identity,
+                        target_label,
+                        has_sni,
+                        bytes_sent: 0,
+                        id_checked: now,
+                        last_seen: now,
+                    })
+                }
+            };
+            let is_fast = entry.bytes_sent < FLOW_FAST_TRACK_BYTES;
+            entry.bytes_sent = entry.bytes_sent.saturating_add(payload.len() as u64);
+            (entry.identity.clone(), entry.target_label.clone(), is_fast)
+        };
+        for (g, label) in to_end {
+            stats.on_connection_end(g, &label);
+        }
+        if let Some((g, exe, label)) = to_start {
+            stats.on_connection_start(g, &exe, &label, false);
         }
         result
     }
@@ -388,7 +513,7 @@ impl FlowTracker {
         Some((meta.identity.clone(), meta.target_label.clone()))
     }
 
-    fn prune(&mut self, now: Instant, stats: &Stats) {
+    fn collect_pruned(&mut self, now: Instant) -> Vec<(FlowKey, AiGroup, String)> {
         self.last_prune = now;
         let expired: Vec<(FlowKey, AiGroup, String)> = self
             .flows
@@ -396,19 +521,35 @@ impl FlowTracker {
             .filter(|(_, m)| now.saturating_duration_since(m.last_seen) >= FLOW_IDLE_EXPIRE)
             .map(|(k, m)| (*k, m.identity.group, m.target_label.clone()))
             .collect();
-        for (k, g, label) in expired {
-            self.flows.remove(&k);
-            if g != AiGroup::Other {
-                stats.on_connection_end(g, &label);
-            }
+        for (k, _, _) in &expired {
+            self.flows.remove(k);
         }
+        expired
+    }
+
+    fn pick_oldest_eviction(&self) -> Option<(FlowKey, AiGroup, String)> {
+        self.flows
+            .iter()
+            .filter(|(_, m)| m.identity.group == AiGroup::Other)
+            .min_by_key(|(_, m)| m.last_seen)
+            .or_else(|| self.flows.iter().min_by_key(|(_, m)| m.last_seen))
+            .map(|(k, m)| (*k, m.identity.group, m.target_label.clone()))
     }
 
     fn close_all(&mut self, stats: &Stats) {
-        for (_, m) in self.flows.drain() {
-            if m.identity.group != AiGroup::Other {
-                stats.on_connection_end(m.identity.group, &m.target_label);
-            }
+        let items: Vec<(AiGroup, String)> = self
+            .flows
+            .drain()
+            .filter_map(|(_, m)| {
+                if m.identity.group != AiGroup::Other {
+                    Some((m.identity.group, m.target_label))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (g, label) in items {
+            stats.on_connection_end(g, &label);
         }
     }
 }
@@ -443,15 +584,18 @@ impl LaneQueue {
 
 struct ShaperState {
     rate_bps: f64,
+    configured_burst: usize,
     burst_bytes: usize,
     tokens: f64,
     last_refill: Instant,
     interactive: VecDeque<QueuedPacket>,
+    interactive_bytes: usize,
     interactive_streak: u32,
     lanes: [LaneQueue; 3],
     virtual_clock: u64,
     paused: bool,
     shutdown: bool,
+    notify_epoch: u64,
 }
 
 impl ShaperState {
@@ -461,16 +605,27 @@ impl ShaperState {
         let burst_bytes = resolve_burst_bytes(rate_bps, cfg.burst_bytes).max(1600);
         Self {
             rate_bps,
+            configured_burst: cfg.burst_bytes,
             burst_bytes,
             tokens: burst_bytes as f64,
             last_refill: now,
             interactive: VecDeque::new(),
+            interactive_bytes: 0,
             interactive_streak: 0,
             lanes: [LaneQueue::new(now), LaneQueue::new(now), LaneQueue::new(now)],
             virtual_clock: 0,
             paused: false,
             shutdown: false,
+            notify_epoch: 0,
         }
+    }
+
+    fn bump_epoch(&mut self) {
+        self.notify_epoch = self.notify_epoch.wrapping_add(1);
+    }
+
+    fn max_debt(&self) -> f64 {
+        (self.rate_bps * 0.5).max(self.burst_bytes as f64)
     }
 
     fn queued_count(&self) -> usize {
@@ -479,11 +634,20 @@ impl ShaperState {
 
     fn enqueue(&mut self, pkt: QueuedPacket, is_interactive: bool) -> Option<QueuedPacket> {
         let now = Instant::now();
+        if pkt.group == AiGroup::Other {
+            return Some(pkt);
+        }
         if is_interactive {
+            let next = self.interactive_bytes.saturating_add(pkt.data.len());
+            if next > MAX_INTERACTIVE_BYTES {
+                return Some(pkt);
+            }
+            self.interactive_bytes = next;
             self.interactive.push_back(pkt);
+            self.bump_epoch();
             return None;
         }
-        let gi = pkt.group.idx().min(2);
+        let gi = pkt.group.idx();
         let catchup_floor = self.virtual_clock.saturating_sub(self.burst_bytes as u64);
         let vclock = self.virtual_clock;
         let lane = &mut self.lanes[gi];
@@ -494,10 +658,11 @@ impl ShaperState {
                 lane.vtime = lane.vtime.max(catchup_floor);
             }
         }
-        if lane.bytes + pkt.data.len() > MAX_LANE_BYTES {
+        let next = lane.bytes.saturating_add(pkt.data.len());
+        if next > MAX_LANE_BYTES {
             return Some(pkt);
         }
-        lane.bytes += pkt.data.len();
+        lane.bytes = next;
         lane.packets.push_back(pkt);
         None
     }
@@ -505,6 +670,7 @@ impl ShaperState {
     fn pop_next_ready(&mut self, now: Instant) -> Option<QueuedPacket> {
         if self.paused || self.rate_bps <= 0.0 || self.shutdown {
             if let Some(p) = self.interactive.pop_front() {
+                self.interactive_bytes = self.interactive_bytes.saturating_sub(p.data.len());
                 return Some(p);
             }
             for l in &mut self.lanes {
@@ -518,22 +684,31 @@ impl ShaperState {
         let has_interactive = !self.interactive.is_empty();
         let best_lane = self.pick_bulk_lane();
         if has_interactive && (best_lane.is_none() || self.interactive_streak < MAX_INTERACTIVE_STREAK) {
-            let need = self.interactive.front().unwrap().data.len() as f64;
+            let need = self.interactive.front()?.data.len() as f64;
             if self.tokens >= need || (need > self.burst_bytes as f64 && self.tokens >= 0.0) {
-                self.tokens -= need;
+                let floor = -self.max_debt();
+                self.tokens = (self.tokens - need).max(floor);
                 self.interactive_streak = self.interactive_streak.saturating_add(1);
-                return self.interactive.pop_front();
+                let p = self.interactive.pop_front()?;
+                self.interactive_bytes = self.interactive_bytes.saturating_sub(p.data.len());
+                return Some(p);
             }
             return None;
         }
-        if let Some(gi) = best_lane {
+        let max_age = if self.rate_bps > 0.0 {
+            MAX_BULK_AGE.max(Duration::from_secs_f64((32768.0 / self.rate_bps).min(5.0)))
+        } else {
+            MAX_BULK_AGE
+        };
+        while let Some(gi) = self.pick_bulk_lane() {
             while let Some(front) = self.lanes[gi].packets.front() {
                 if front.is_tcp
                     && self.lanes[gi].bytes > 32 * 1024
-                    && now.saturating_duration_since(front.enqueued_at) > MAX_BULK_AGE
+                    && now.saturating_duration_since(front.enqueued_at) > max_age
                 {
-                    let dropped = self.lanes[gi].packets.pop_front().unwrap();
-                    self.lanes[gi].bytes = self.lanes[gi].bytes.saturating_sub(dropped.data.len());
+                    if let Some(dropped) = self.lanes[gi].packets.pop_front() {
+                        self.lanes[gi].bytes = self.lanes[gi].bytes.saturating_sub(dropped.data.len());
+                    }
                     continue;
                 }
                 break;
@@ -541,8 +716,9 @@ impl ShaperState {
             if let Some(front) = self.lanes[gi].packets.front() {
                 let need = front.data.len() as f64;
                 if self.tokens >= need || (need > self.burst_bytes as f64 && self.tokens >= 0.0) {
-                    self.tokens -= need;
-                    let pkt = self.lanes[gi].packets.pop_front().unwrap();
+                    let floor = -self.max_debt();
+                    self.tokens = (self.tokens - need).max(floor);
+                    let pkt = self.lanes[gi].packets.pop_front()?;
                     self.lanes[gi].bytes = self.lanes[gi].bytes.saturating_sub(pkt.data.len());
                     let new_v = self.lanes[gi]
                         .vtime
@@ -563,8 +739,8 @@ impl ShaperState {
                     self.interactive_streak = 0;
                     return Some(pkt);
                 }
+                return None;
             }
-            return None;
         }
         None
     }
@@ -600,14 +776,20 @@ impl ShaperState {
         if self.tokens >= need || (need > self.burst_bytes as f64 && self.tokens >= 0.0) {
             return Some(Duration::ZERO);
         }
-        let target_tokens = if need > self.burst_bytes as f64 { 0.0 } else { need };
+        let target_tokens = if need > self.burst_bytes as f64 {
+            0.0
+        } else {
+            need
+        };
         let deficit = (target_tokens - self.tokens).max(1.0);
-        Some(Duration::from_secs_f64((deficit / self.rate_bps).max(0.0005)).min(Duration::from_millis(50)))
+        let secs = (deficit / self.rate_bps).clamp(0.0005, 0.05);
+        Some(Duration::from_secs_f64(secs))
     }
 
     fn drain_all(&mut self) -> Vec<QueuedPacket> {
         let mut out = Vec::new();
         while let Some(p) = self.interactive.pop_front() {
+            self.interactive_bytes = self.interactive_bytes.saturating_sub(p.data.len());
             out.push(p);
         }
         for l in &mut self.lanes {
@@ -622,12 +804,44 @@ impl ShaperState {
 
 pub struct WinDivertEngine {
     api: WinDivertApi,
+    _module: ModuleGuard,
     shaper_handle: isize,
     sniff_handle: isize,
     shared: Arc<(Mutex<ShaperState>, Condvar)>,
     queued_approx: Arc<AtomicUsize>,
     stop_flag: Arc<AtomicBool>,
     threads: Mutex<Vec<JoinHandle<()>>>,
+    closed: Mutex<bool>,
+}
+
+fn cleanup_partial_start(
+    api: WinDivertApi,
+    shaper_handle: isize,
+    sniff_handle: isize,
+    shared: &(Mutex<ShaperState>, Condvar),
+    stop_flag: &AtomicBool,
+    threads: Vec<JoinHandle<()>>,
+) {
+    stop_flag.store(true, Ordering::SeqCst);
+    unsafe {
+        let _ = (api.shutdown)(shaper_handle, WINDIVERT_SHUTDOWN_RECV);
+        let _ = (api.shutdown)(sniff_handle, WINDIVERT_SHUTDOWN_BOTH);
+    }
+    {
+        let (lock, cv) = shared;
+        let mut st = lock_unpoison(lock);
+        st.shutdown = true;
+        st.bump_epoch();
+        cv.notify_all();
+    }
+    for h in threads {
+        let _ = h.join();
+    }
+    unsafe {
+        let _ = (api.shutdown)(shaper_handle, WINDIVERT_SHUTDOWN_BOTH);
+        let _ = (api.close)(shaper_handle);
+        let _ = (api.close)(sniff_handle);
+    }
 }
 
 impl WinDivertEngine {
@@ -636,30 +850,35 @@ impl WinDivertEngine {
         stats: Arc<Stats>,
         classifier: Arc<ProcessClassifier>,
     ) -> Result<Arc<Self>, String> {
-        let api = WinDivertApi::load()?;
+        let (api, module) = WinDivertApi::load()?;
         api.check_filter(OUTBOUND_FILTER)?;
         api.check_filter(INBOUND_SNIFF_FILTER)?;
 
-        let out_c = CString::new(OUTBOUND_FILTER).unwrap();
+        let out_c = CString::new(OUTBOUND_FILTER).map_err(|_| "invalid outbound filter".to_string())?;
         let shaper_handle = unsafe { (api.open)(out_c.as_ptr(), WINDIVERT_LAYER_NETWORK, 0, 0) };
         if shaper_handle == INVALID_HANDLE_VALUE || shaper_handle == 0 {
             let err = unsafe { GetLastError() };
             return Err(format_open_error(err));
         }
         unsafe {
-            (api.set_param)(shaper_handle, WINDIVERT_PARAM_QUEUE_LENGTH, 8192);
-            (api.set_param)(shaper_handle, WINDIVERT_PARAM_QUEUE_TIME, 1000);
-            (api.set_param)(shaper_handle, WINDIVERT_PARAM_QUEUE_SIZE, 8 * 1024 * 1024);
+            let _ = (api.set_param)(shaper_handle, WINDIVERT_PARAM_QUEUE_LENGTH, 8192);
+            let _ = (api.set_param)(shaper_handle, WINDIVERT_PARAM_QUEUE_TIME, 1000);
+            let _ = (api.set_param)(shaper_handle, WINDIVERT_PARAM_QUEUE_SIZE, 8 * 1024 * 1024);
         }
 
-        let in_c = CString::new(INBOUND_SNIFF_FILTER).unwrap();
+        let in_c = CString::new(INBOUND_SNIFF_FILTER).map_err(|_| {
+            unsafe {
+                let _ = (api.close)(shaper_handle);
+            }
+            "invalid inbound filter".to_string()
+        })?;
         let sniff_handle =
             unsafe { (api.open)(in_c.as_ptr(), WINDIVERT_LAYER_NETWORK, -1, WINDIVERT_FLAG_SNIFF) };
         if sniff_handle == INVALID_HANDLE_VALUE || sniff_handle == 0 {
-            unsafe {
-                (api.close)(shaper_handle);
-            }
             let err = unsafe { GetLastError() };
+            unsafe {
+                let _ = (api.close)(shaper_handle);
+            }
             return Err(format_open_error(err));
         }
 
@@ -673,12 +892,16 @@ impl WinDivertEngine {
         let p_shared = Arc::clone(&shared);
         let p_stats = Arc::clone(&stats);
         let p_queued = Arc::clone(&queued_approx);
-        threads.push(
-            thread::Builder::new()
-                .name("netramp-wd-pacer".to_string())
-                .spawn(move || pacer_loop(api, shaper_handle, p_shared, p_stats, p_queued))
-                .map_err(|e| format!("spawn pacer failed: {e}"))?,
-        );
+        match thread::Builder::new()
+            .name("netramp-wd-pacer".to_string())
+            .spawn(move || pacer_loop(api, shaper_handle, p_shared, p_stats, p_queued))
+        {
+            Ok(h) => threads.push(h),
+            Err(e) => {
+                cleanup_partial_start(api, shaper_handle, sniff_handle, &shared, &stop_flag, threads);
+                return Err(format!("spawn pacer failed: {e}"));
+            }
+        }
 
         let r_shared = Arc::clone(&shared);
         let r_stats = Arc::clone(&stats);
@@ -686,42 +909,51 @@ impl WinDivertEngine {
         let r_flows = Arc::clone(&flows);
         let r_stop = Arc::clone(&stop_flag);
         let r_queued = Arc::clone(&queued_approx);
-        threads.push(
-            thread::Builder::new()
-                .name("netramp-wd-recv".to_string())
-                .spawn(move || {
-                    recv_loop(
-                        api,
-                        shaper_handle,
-                        r_shared,
-                        r_stats,
-                        r_cls,
-                        r_flows,
-                        r_stop,
-                        r_queued,
-                    )
-                })
-                .map_err(|e| format!("spawn recv failed: {e}"))?,
-        );
+        match thread::Builder::new()
+            .name("netramp-wd-recv".to_string())
+            .spawn(move || {
+                recv_loop(
+                    api,
+                    shaper_handle,
+                    r_shared,
+                    r_stats,
+                    r_cls,
+                    r_flows,
+                    r_stop,
+                    r_queued,
+                )
+            }) {
+            Ok(h) => threads.push(h),
+            Err(e) => {
+                cleanup_partial_start(api, shaper_handle, sniff_handle, &shared, &stop_flag, threads);
+                return Err(format!("spawn recv failed: {e}"));
+            }
+        }
 
         let s_stats = Arc::clone(&stats);
         let s_flows = Arc::clone(&flows);
         let s_stop = Arc::clone(&stop_flag);
-        threads.push(
-            thread::Builder::new()
-                .name("netramp-wd-sniff".to_string())
-                .spawn(move || sniff_loop(api, sniff_handle, s_stats, s_flows, s_stop))
-                .map_err(|e| format!("spawn sniff failed: {e}"))?,
-        );
+        match thread::Builder::new()
+            .name("netramp-wd-sniff".to_string())
+            .spawn(move || sniff_loop(api, sniff_handle, s_stats, s_flows, s_stop))
+        {
+            Ok(h) => threads.push(h),
+            Err(e) => {
+                cleanup_partial_start(api, shaper_handle, sniff_handle, &shared, &stop_flag, threads);
+                return Err(format!("spawn sniff failed: {e}"));
+            }
+        }
 
         Ok(Arc::new(Self {
             api,
+            _module: module,
             shaper_handle,
             sniff_handle,
             shared,
             queued_approx,
             stop_flag,
             threads: Mutex::new(threads),
+            closed: Mutex::new(false),
         }))
     }
 
@@ -731,48 +963,80 @@ impl WinDivertEngine {
 
     pub fn set_upload_kbps(&self, kbps: u64) {
         let (lock, cv) = &*self.shared;
-        let mut st = lock.lock().unwrap();
-        st.rate_bps = kbps_to_bps(kbps);
-        st.burst_bytes = resolve_burst_bytes(st.rate_bps, 0).max(1600);
-        if st.tokens > st.burst_bytes as f64 {
-            st.tokens = st.burst_bytes as f64;
+        let mut st = lock_unpoison(lock);
+        let now = Instant::now();
+        if !st.paused {
+            let st_mut = &mut *st;
+            refill_tokens(
+                &mut st_mut.tokens,
+                &mut st_mut.last_refill,
+                now,
+                st_mut.rate_bps,
+                st_mut.burst_bytes as f64,
+            );
         }
-        cv.notify_one();
+        st.rate_bps = kbps_to_bps(kbps);
+        st.burst_bytes = resolve_burst_bytes(st.rate_bps, st.configured_burst).max(1600);
+        if st.rate_bps <= 0.0 {
+            st.tokens = st.burst_bytes as f64;
+        } else {
+            let floor = -st.max_debt();
+            st.tokens = st.tokens.clamp(floor, st.burst_bytes as f64);
+        }
+        st.last_refill = now;
+        st.bump_epoch();
+        cv.notify_all();
+    }
+
+    pub fn set_burst_bytes(&self, burst_bytes: usize) {
+        let (lock, cv) = &*self.shared;
+        let mut st = lock_unpoison(lock);
+        st.configured_burst = burst_bytes;
+        st.burst_bytes = resolve_burst_bytes(st.rate_bps, st.configured_burst).max(1600);
+        let floor = -st.max_debt();
+        st.tokens = st.tokens.clamp(floor, st.burst_bytes as f64);
+        st.bump_epoch();
+        cv.notify_all();
     }
 
     pub fn set_paused(&self, paused: bool) {
         let (lock, cv) = &*self.shared;
-        let mut st = lock.lock().unwrap();
+        let mut st = lock_unpoison(lock);
         st.paused = paused;
         if !paused {
             st.last_refill = Instant::now();
         }
-        cv.notify_one();
+        st.bump_epoch();
+        cv.notify_all();
     }
 
     pub fn shutdown(&self) {
-        if self.stop_flag.swap(true, Ordering::SeqCst) {
+        let mut closed = lock_unpoison(&self.closed);
+        if *closed {
             return;
         }
+        self.stop_flag.store(true, Ordering::SeqCst);
         unsafe {
-            (self.api.shutdown)(self.shaper_handle, WINDIVERT_SHUTDOWN_RECV);
-            (self.api.shutdown)(self.sniff_handle, WINDIVERT_SHUTDOWN_BOTH);
+            let _ = (self.api.shutdown)(self.shaper_handle, WINDIVERT_SHUTDOWN_RECV);
+            let _ = (self.api.shutdown)(self.sniff_handle, WINDIVERT_SHUTDOWN_BOTH);
         }
         {
             let (lock, cv) = &*self.shared;
-            let mut st = lock.lock().unwrap();
+            let mut st = lock_unpoison(lock);
             st.shutdown = true;
+            st.bump_epoch();
             cv.notify_all();
         }
-        let handles: Vec<JoinHandle<()>> = self.threads.lock().unwrap().drain(..).collect();
+        let handles: Vec<JoinHandle<()>> = lock_unpoison(&self.threads).drain(..).collect();
         for h in handles {
             let _ = h.join();
         }
         unsafe {
-            (self.api.shutdown)(self.shaper_handle, WINDIVERT_SHUTDOWN_BOTH);
-            (self.api.close)(self.shaper_handle);
-            (self.api.close)(self.sniff_handle);
+            let _ = (self.api.shutdown)(self.shaper_handle, WINDIVERT_SHUTDOWN_BOTH);
+            let _ = (self.api.close)(self.shaper_handle);
+            let _ = (self.api.close)(self.sniff_handle);
         }
+        *closed = true;
     }
 }
 
@@ -789,6 +1053,13 @@ fn format_open_error(code: u32) -> String {
         577 => "WinDivert64.sys 簽章驗證失敗".to_string(),
         _ => format!("WinDivertOpen 失敗 (錯誤碼 {code})"),
     }
+}
+
+fn is_fatal_recv_error(code: u32) -> bool {
+    matches!(
+        code,
+        ERROR_ACCESS_DENIED | ERROR_INVALID_HANDLE | ERROR_NO_DATA | ERROR_OPERATION_ABORTED
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -820,6 +1091,9 @@ fn recv_loop(
             if stop_flag.load(Ordering::Relaxed) {
                 break;
             }
+            if is_fatal_recv_error(unsafe { GetLastError() }) {
+                break;
+            }
             thread::sleep(Duration::from_millis(1));
             continue;
         }
@@ -829,33 +1103,33 @@ fn recv_loop(
         }
         let pkt_bytes = &buf[..n];
         let Some(parsed) = parse_ip_packet(pkt_bytes) else {
-            send_raw(api, handle, pkt_bytes, &addr);
+            let _ = send_raw(api, handle, pkt_bytes, &addr);
             continue;
         };
         if is_private_ip(parsed.dst_ip) {
-            send_raw(api, handle, pkt_bytes, &addr);
+            let _ = send_raw(api, handle, pkt_bytes, &addr);
             continue;
         }
         let key = FlowKey {
             is_tcp: parsed.is_tcp,
             is_v6: parsed.is_v6,
+            local_ip: parsed.src_ip,
             local_port: parsed.src_port,
             remote_ip: parsed.dst_ip,
             remote_port: parsed.dst_port,
         };
         let payload = &pkt_bytes[parsed.payload_offset..parsed.payload_offset + parsed.payload_len];
-        let (identity, target_label, is_fast) = {
-            let mut ft = flows.lock().unwrap();
-            ft.resolve_outbound(key, payload, &classifier, &stats)
-        };
+        let (identity, target_label, is_fast) =
+            FlowTracker::resolve_outbound(&flows, key, payload, &classifier, &stats);
         if identity.group == AiGroup::Other {
-            send_raw(api, handle, pkt_bytes, &addr);
+            let _ = send_raw(api, handle, pkt_bytes, &addr);
             continue;
         }
-        let is_interactive = is_fast || parsed.payload_len <= INTERACTIVE_PAYLOAD_MAX;
+        let is_interactive = parsed.payload_len <= INTERACTIVE_PAYLOAD_MAX
+            || (is_fast && pkt_bytes.len() <= INTERACTIVE_FAST_PACKET_MAX);
         let (lock, cv) = &*shared;
         let pass_now = {
-            let mut st = lock.lock().unwrap();
+            let mut st = lock_unpoison(lock);
             if st.paused || st.rate_bps <= 0.0 || st.shutdown {
                 true
             } else {
@@ -874,12 +1148,11 @@ fn recv_loop(
                 false
             }
         };
-        if pass_now {
-            send_raw(api, handle, pkt_bytes, &addr);
+        if pass_now && send_raw(api, handle, pkt_bytes, &addr) {
             stats.on_upload(identity.group, &identity.exe_name, &target_label, n as u64, false);
         }
     }
-    flows.lock().unwrap().close_all(&stats);
+    lock_unpoison(&flows).close_all(&stats);
 }
 
 fn pacer_loop(
@@ -892,19 +1165,17 @@ fn pacer_loop(
     let (lock, cv) = &*shared;
     loop {
         let mut ready: Vec<QueuedPacket> = Vec::new();
-        let sleep_dur: Option<Duration>;
         {
-            let mut st = lock.lock().unwrap();
+            let mut st = lock_unpoison(lock);
             loop {
                 if st.shutdown {
                     ready = st.drain_all();
                     queued_approx.store(0, Ordering::Relaxed);
-                    sleep_dur = None;
                     break;
                 }
                 if st.queued_count() == 0 {
                     queued_approx.store(0, Ordering::Relaxed);
-                    st = cv.wait(st).unwrap();
+                    st = wait_unpoison(cv, st);
                     continue;
                 }
                 let now = Instant::now();
@@ -923,29 +1194,30 @@ fn pacer_loop(
                     }
                 }
                 queued_approx.store(st.queued_count(), Ordering::Relaxed);
-                sleep_dur = if ready.is_empty() {
-                    st.next_wait()
-                } else {
-                    Some(Duration::ZERO)
-                };
+                if !ready.is_empty() {
+                    break;
+                }
+                if let Some(dur) = st.next_wait() {
+                    if !dur.is_zero() {
+                        let (next_st, _) = wait_timeout_unpoison(cv, st, dur);
+                        st = next_st;
+                        continue;
+                    }
+                }
                 break;
             }
             if st.shutdown {
                 drop(st);
                 for pkt in ready {
-                    send_raw(api, handle, &pkt.data, &pkt.addr);
+                    let _ = send_raw(api, handle, &pkt.data, &pkt.addr);
                 }
                 return;
             }
         }
         for pkt in ready {
             let len = pkt.data.len() as u64;
-            send_raw(api, handle, &pkt.data, &pkt.addr);
-            stats.on_upload(pkt.group, &pkt.exe_name, &pkt.target_label, len, false);
-        }
-        if let Some(dur) = sleep_dur {
-            if !dur.is_zero() {
-                thread::sleep(dur);
+            if send_raw(api, handle, &pkt.data, &pkt.addr) {
+                stats.on_upload(pkt.group, &pkt.exe_name, &pkt.target_label, len, false);
             }
         }
     }
@@ -976,6 +1248,9 @@ fn sniff_loop(
             if stop_flag.load(Ordering::Relaxed) {
                 break;
             }
+            if is_fatal_recv_error(unsafe { GetLastError() }) {
+                break;
+            }
             thread::sleep(Duration::from_millis(2));
             continue;
         }
@@ -992,6 +1267,7 @@ fn sniff_loop(
         let key = FlowKey {
             is_tcp: parsed.is_tcp,
             is_v6: parsed.is_v6,
+            local_ip: parsed.dst_ip,
             local_port: parsed.dst_port,
             remote_ip: parsed.src_ip,
             remote_port: parsed.src_port,
@@ -1006,15 +1282,16 @@ fn sniff_loop(
     }
 }
 
-fn send_raw(api: WinDivertApi, handle: isize, data: &[u8], addr: &WinDivertAddress) {
+fn send_raw(api: WinDivertApi, handle: isize, data: &[u8], addr: &WinDivertAddress) -> bool {
     let mut sent: u32 = 0;
-    unsafe {
+    let ok = unsafe {
         (api.send)(
             handle,
             data.as_ptr() as *const c_void,
             data.len() as u32,
             &mut sent,
             addr,
-        );
-    }
+        )
+    };
+    ok != 0 && sent as usize == data.len()
 }

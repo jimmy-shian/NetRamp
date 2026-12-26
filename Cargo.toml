@@ -8,11 +8,11 @@ portable = []
 
 [[bin]]
 name = "netramp"
-path = "src/main.rs"
+path = "src/bin/netramp.rs"
 
 [[bin]]
 name = "NetRampApp"
-path = "src/main.rs"
+path = "src/bin/netramp_app.rs"
 required-features = ["portable"]
 
 [profile.release]

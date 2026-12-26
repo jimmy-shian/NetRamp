@@ -4,7 +4,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::config::{kbps_to_bps, resolve_burst_bytes, resolve_slice_bytes, Config};
-use crate::net_util::refill_tokens;
+use crate::net_util::{lock_unpoison, refill_tokens, wait_timeout_unpoison, wait_unpoison};
 
 const MAX_INTERACTIVE_STREAK: u32 = 4;
 const INTERACTIVE_SLICE_CAP: usize = 1024;
@@ -24,17 +24,17 @@ impl WaitSlot {
     }
 
     fn resolve(&self, granted: usize) {
-        let mut guard = self.result.lock().unwrap();
+        let mut guard = lock_unpoison(&self.result);
         *guard = Some(granted);
         self.cv.notify_one();
     }
 
     fn wait(&self) -> usize {
-        let mut guard = self.result.lock().unwrap();
+        let mut guard = lock_unpoison(&self.result);
         while guard.is_none() {
-            guard = self.cv.wait(guard).unwrap();
+            guard = wait_unpoison(&self.cv, guard);
         }
-        guard.unwrap()
+        guard.unwrap_or(0)
     }
 }
 
@@ -61,6 +61,7 @@ struct SchedulerState {
     last_refill: Instant,
     paused: bool,
     shutdown: bool,
+    notify_epoch: u64,
     next_ticket_id: u64,
     interactive_streak: u32,
     interactive_queue: VecDeque<u64>,
@@ -87,6 +88,7 @@ impl SchedulerState {
             last_refill: Instant::now(),
             paused: false,
             shutdown: false,
+            notify_epoch: 0,
             next_ticket_id: 1,
             interactive_streak: 0,
             interactive_queue: VecDeque::new(),
@@ -96,15 +98,30 @@ impl SchedulerState {
         }
     }
 
-    fn apply_rate_params(&mut self) {
+    fn bump_epoch(&mut self) {
+        self.notify_epoch = self.notify_epoch.wrapping_add(1);
+    }
+
+    fn apply_rate_params(&mut self, now: Instant) {
+        if !self.paused {
+            refill_tokens(
+                &mut self.available_tokens,
+                &mut self.last_refill,
+                now,
+                self.rate_bps,
+                self.burst_bytes as f64,
+            );
+        }
         self.rate_bps = kbps_to_bps(self.upload_kbps);
         self.burst_bytes = resolve_burst_bytes(self.rate_bps, self.configured_burst);
         self.slice_bytes =
             resolve_slice_bytes(self.rate_bps, self.burst_bytes, self.configured_slice);
         self.interactive_slice = self.slice_bytes.min(INTERACTIVE_SLICE_CAP).max(256);
-        if self.available_tokens > self.burst_bytes as f64 {
+        if self.rate_bps <= 0.0 || self.available_tokens > self.burst_bytes as f64 {
             self.available_tokens = self.burst_bytes as f64;
         }
+        self.last_refill = now;
+        self.bump_epoch();
     }
 
     fn has_waiters(&self) -> bool {
@@ -117,10 +134,10 @@ impl SchedulerState {
             .virtual_clock
             .saturating_sub(self.burst_bytes.max(self.slice_bytes) as u64);
         let vclock = self.virtual_clock;
-        if self.lanes.len() > 256 {
+        if self.lanes.len() > 64 {
             self.lanes.retain(|_, m| {
                 !m.queue.is_empty()
-                    || now.saturating_duration_since(m.last_served) < Duration::from_secs(60)
+                    || now.saturating_duration_since(m.last_served) < Duration::from_secs(1)
             });
         }
         let meta = self.lanes.entry(lane).or_insert(LaneMeta {
@@ -138,27 +155,24 @@ impl SchedulerState {
         meta.queue.push_back(id);
     }
 
-    fn peek_next_ticket(&mut self) -> Option<(u64, bool)> {
+    fn peek_next_ticket(&mut self) -> Option<(u64, Option<String>)> {
         while let Some(&id) = self.interactive_queue.front() {
             if self.tickets.contains_key(&id) {
                 break;
             }
             self.interactive_queue.pop_front();
         }
-        let has_interactive = !self.interactive_queue.is_empty();
+        let first_interactive = self.interactive_queue.front().copied();
         let bulk_pick = self.peek_bulk_lane();
-        if has_interactive
-            && (bulk_pick.is_none() || self.interactive_streak < MAX_INTERACTIVE_STREAK)
-        {
-            return Some((*self.interactive_queue.front().unwrap(), true));
+        if let Some(id) = first_interactive {
+            if bulk_pick.is_none() || self.interactive_streak < MAX_INTERACTIVE_STREAK {
+                return Some((id, None));
+            }
         }
-        if let Some((_, id)) = bulk_pick {
-            return Some((id, false));
+        if let Some((lane, id)) = bulk_pick {
+            return Some((id, Some(lane)));
         }
-        if has_interactive {
-            return Some((*self.interactive_queue.front().unwrap(), true));
-        }
-        None
+        first_interactive.map(|id| (id, None))
     }
 
     fn peek_bulk_lane(&mut self) -> Option<(String, u64)> {
@@ -184,16 +198,15 @@ impl SchedulerState {
         best.map(|(_, l, id)| (l, id))
     }
 
-    fn pop_next_ticket(&mut self, interactive: bool, granted: usize) -> Option<Ticket> {
-        if interactive {
+    fn pop_next_ticket(&mut self, bulk_lane: Option<&str>, granted: usize) -> Option<Ticket> {
+        let Some(lane) = bulk_lane else {
             let id = self.interactive_queue.pop_front()?;
             self.interactive_streak = self.interactive_streak.saturating_add(1);
             return self.tickets.remove(&id);
-        }
-        let (lane, _) = self.peek_bulk_lane()?;
+        };
         let now = Instant::now();
         let (id, new_vtime) = {
-            let meta = self.lanes.get_mut(&lane)?;
+            let meta = self.lanes.get_mut(lane)?;
             let id = meta.queue.pop_front()?;
             meta.vtime = meta
                 .vtime
@@ -219,9 +232,7 @@ impl SchedulerState {
     fn drain_all(&mut self, grant_full: bool) -> Vec<(Arc<WaitSlot>, usize)> {
         let mut ready = Vec::with_capacity(self.tickets.len());
         self.interactive_queue.clear();
-        for meta in self.lanes.values_mut() {
-            meta.queue.clear();
-        }
+        self.lanes.clear();
         self.interactive_streak = 0;
         for (_, t) in self.tickets.drain() {
             let amount = if grant_full { t.requested } else { 0 };
@@ -311,17 +322,16 @@ impl RampLimiter {
         let slot = Arc::new(WaitSlot::new());
         {
             let (lock, cv) = &*self.shared;
-            let mut state = lock.lock().unwrap();
+            let mut state = lock_unpoison(lock);
             if state.shutdown {
                 return 0;
             }
             if !state.paused && state.rate_bps <= 0.0 && !state.has_waiters() {
-                let granted = requested.min(state.slice_bytes.max(1));
-                flow.consume(granted, Instant::now());
-                return granted;
+                flow.consume(requested, Instant::now());
+                return requested;
             }
             let slice_cap = if interactive {
-                state.interactive_slice.min(flow.fast_remaining.max(256))
+                state.interactive_slice.min(flow.fast_remaining.max(1))
             } else {
                 state.slice_bytes
             };
@@ -337,6 +347,7 @@ impl RampLimiter {
             );
             if interactive {
                 state.interactive_queue.push_back(id);
+                state.bump_epoch();
             } else {
                 state.enqueue_bulk(flow.lane.clone(), id);
             }
@@ -351,41 +362,45 @@ impl RampLimiter {
 
     pub fn set_upload_kbps(&self, kbps: u64) {
         let (lock, cv) = &*self.shared;
-        let mut state = lock.lock().unwrap();
+        let mut state = lock_unpoison(lock);
+        let now = Instant::now();
         state.upload_kbps = kbps;
-        state.apply_rate_params();
+        state.apply_rate_params(now);
         cv.notify_one();
     }
 
     pub fn set_burst_bytes(&self, burst_bytes: usize) {
         let (lock, cv) = &*self.shared;
-        let mut state = lock.lock().unwrap();
+        let mut state = lock_unpoison(lock);
+        let now = Instant::now();
         state.configured_burst = burst_bytes;
-        state.apply_rate_params();
+        state.apply_rate_params(now);
         cv.notify_one();
     }
 
     pub fn set_slice_bytes(&self, slice_bytes: usize) {
         let (lock, cv) = &*self.shared;
-        let mut state = lock.lock().unwrap();
+        let mut state = lock_unpoison(lock);
+        let now = Instant::now();
         state.configured_slice = slice_bytes;
-        state.apply_rate_params();
+        state.apply_rate_params(now);
         cv.notify_one();
     }
 
     pub fn set_paused(&self, paused: bool) {
         let (lock, cv) = &*self.shared;
-        let mut state = lock.lock().unwrap();
+        let mut state = lock_unpoison(lock);
         state.paused = paused;
         if !paused {
             state.last_refill = Instant::now();
         }
+        state.bump_epoch();
         cv.notify_one();
     }
 
     pub fn config_snapshot(&self) -> LimiterConfigSnapshot {
         let (lock, _) = &*self.shared;
-        let state = lock.lock().unwrap();
+        let state = lock_unpoison(lock);
         LimiterConfigSnapshot {
             upload_kbps: state.upload_kbps,
             burst_bytes: state.burst_bytes,
@@ -398,8 +413,9 @@ impl RampLimiter {
     pub fn shutdown(&self) {
         let drained = {
             let (lock, cv) = &*self.shared;
-            let mut state = lock.lock().unwrap();
+            let mut state = lock_unpoison(lock);
             state.shutdown = true;
+            state.bump_epoch();
             let drained = state.drain_all(false);
             cv.notify_all();
             drained
@@ -407,7 +423,8 @@ impl RampLimiter {
         for (slot, amount) in drained {
             slot.resolve(amount);
         }
-        if let Some(handle) = self.pacer.lock().unwrap().take() {
+        let mut pacer = lock_unpoison(&self.pacer);
+        if let Some(handle) = pacer.take() {
             let _ = handle.join();
         }
     }
@@ -419,21 +436,47 @@ impl Drop for RampLimiter {
     }
 }
 
+struct PacerExitGuard<'a> {
+    shared: &'a (Mutex<SchedulerState>, Condvar),
+}
+
+impl Drop for PacerExitGuard<'_> {
+    fn drop(&mut self) {
+        let drained = {
+            let (lock, cv) = self.shared;
+            let mut state = lock_unpoison(lock);
+            state.shutdown = true;
+            state.bump_epoch();
+            let drained = state.drain_all(false);
+            cv.notify_all();
+            drained
+        };
+        for (slot, amount) in drained {
+            slot.resolve(amount);
+        }
+    }
+}
+
 fn pacer_loop(shared: Arc<(Mutex<SchedulerState>, Condvar)>) {
+    let _exit_guard = PacerExitGuard { shared: &shared };
     let (lock, cv) = &*shared;
     loop {
         let mut to_wake: Vec<(Arc<WaitSlot>, usize)> = Vec::new();
         let sleep_dur: Option<Duration>;
+        let seen_epoch: u64;
+        let wait_base: Instant;
         {
-            let mut state = lock.lock().unwrap();
+            let mut state = lock_unpoison(lock);
             loop {
                 if state.shutdown {
                     to_wake = state.drain_all(false);
                     sleep_dur = None;
+                    seen_epoch = state.notify_epoch;
+                    wait_base = Instant::now();
                     break;
                 }
                 if !state.has_waiters() || state.paused {
-                    state = cv.wait(state).unwrap();
+                    state = wait_unpoison(cv, state);
                     continue;
                 }
                 let now = Instant::now();
@@ -448,11 +491,13 @@ fn pacer_loop(shared: Arc<(Mutex<SchedulerState>, Condvar)>) {
                 if state.rate_bps <= 0.0 {
                     to_wake = state.drain_all(true);
                     sleep_dur = None;
+                    seen_epoch = state.notify_epoch;
+                    wait_base = now;
                     break;
                 }
                 let mut wait_needed = None;
-                while let Some((id, interactive)) = state.peek_next_ticket() {
-                    let cap = if interactive {
+                while let Some((id, bulk_lane)) = state.peek_next_ticket() {
+                    let cap = if bulk_lane.is_none() {
                         state.interactive_slice
                     } else {
                         state.slice_bytes
@@ -464,20 +509,23 @@ fn pacer_loop(shared: Arc<(Mutex<SchedulerState>, Condvar)>) {
                     let need = req as f64;
                     if state.available_tokens >= need {
                         state.available_tokens -= need;
-                        if let Some(ticket) = state.pop_next_ticket(interactive, req) {
+                        if let Some(ticket) = state.pop_next_ticket(bulk_lane.as_deref(), req) {
                             to_wake.push((ticket.slot, req));
                         }
                     } else {
                         let deficit = need - state.available_tokens;
-                        let secs = (deficit / state.rate_bps).max(0.0005);
+                        let secs = (deficit / state.rate_bps).clamp(0.0005, 0.05);
                         wait_needed = Some(Duration::from_secs_f64(secs).min(MAX_PACER_SLEEP));
                         break;
                     }
                 }
                 sleep_dur = wait_needed;
+                seen_epoch = state.notify_epoch;
+                wait_base = now;
                 break;
             }
             if state.shutdown {
+                drop(state);
                 for (slot, amount) in to_wake {
                     slot.resolve(amount);
                 }
@@ -491,9 +539,9 @@ fn pacer_loop(shared: Arc<(Mutex<SchedulerState>, Condvar)>) {
             if dur <= Duration::from_millis(20) {
                 thread::sleep(dur);
             } else {
-                let mut state = lock.lock().unwrap();
-                let target = Instant::now() + dur;
-                while !state.shutdown && !state.paused {
+                let mut state = lock_unpoison(lock);
+                let target = wait_base + dur;
+                while !state.shutdown && !state.paused && state.notify_epoch == seen_epoch {
                     let now = Instant::now();
                     if now >= target {
                         break;
@@ -504,9 +552,8 @@ fn pacer_loop(shared: Arc<(Mutex<SchedulerState>, Condvar)>) {
                         thread::sleep(remaining);
                         break;
                     }
-                    let (next_state, timeout_res) = cv
-                        .wait_timeout(state, remaining - Duration::from_millis(16))
-                        .unwrap();
+                    let (next_state, timeout_res) =
+                        wait_timeout_unpoison(cv, state, remaining - Duration::from_millis(16));
                     state = next_state;
                     if !timeout_res.timed_out() {
                         break;

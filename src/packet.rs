@@ -33,8 +33,17 @@ fn parse_ipv4(buf: &[u8]) -> Option<ParsedPacket> {
     if ihl < 20 || buf.len() < ihl {
         return None;
     }
-    let total_len = (u16::from_be_bytes([buf[2], buf[3]]) as usize).min(buf.len());
-    if total_len < ihl {
+    let raw_total = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+    let total_len = if raw_total == 0 {
+        buf.len()
+    } else {
+        if raw_total < ihl || raw_total > buf.len() {
+            return None;
+        }
+        raw_total
+    };
+    let frag = u16::from_be_bytes([buf[6], buf[7]]);
+    if (frag & 0x1fff) != 0 {
         return None;
     }
     let proto = buf[9];
@@ -48,7 +57,15 @@ fn parse_ipv6(buf: &[u8]) -> Option<ParsedPacket> {
         return None;
     }
     let payload_len = u16::from_be_bytes([buf[4], buf[5]]) as usize;
-    let total_len = (40 + payload_len).min(buf.len());
+    let total_len = if payload_len == 0 {
+        buf.len()
+    } else {
+        let declared = 40usize.checked_add(payload_len)?;
+        if declared > buf.len() {
+            return None;
+        }
+        declared
+    };
     let mut next_hdr = buf[6];
     let mut offset = 40usize;
     for _ in 0..8 {
@@ -64,8 +81,23 @@ fn parse_ipv6(buf: &[u8]) -> Option<ParsedPacket> {
                     return None;
                 }
             }
+            51 => {
+                if offset + 2 > total_len {
+                    return None;
+                }
+                next_hdr = buf[offset];
+                let hdr_len = (buf[offset + 1] as usize + 2) * 4;
+                offset = offset.checked_add(hdr_len)?;
+                if offset > total_len {
+                    return None;
+                }
+            }
             44 => {
                 if offset + 8 > total_len {
+                    return None;
+                }
+                let frag = u16::from_be_bytes([buf[offset + 2], buf[offset + 3]]);
+                if (frag >> 3) != 0 {
                     return None;
                 }
                 next_hdr = buf[offset];
@@ -123,10 +155,11 @@ fn parse_l4(
                 return None;
             }
             let udp_len = u16::from_be_bytes([buf[l4_offset + 4], buf[l4_offset + 5]]) as usize;
+            if udp_len < 8 {
+                return None;
+            }
             let payload_offset = l4_offset + 8;
-            let payload_len = udp_len
-                .saturating_sub(8)
-                .min(total_len.saturating_sub(payload_offset));
+            let payload_len = (udp_len - 8).min(total_len.saturating_sub(payload_offset));
             Some(ParsedPacket {
                 is_v6,
                 is_tcp: false,
@@ -142,16 +175,38 @@ fn parse_l4(
     }
 }
 
-pub fn extract_tls_sni(payload: &[u8]) -> Option<String> {
-    if payload.len() < 43 {
-        return None;
+fn is_valid_sni_host(raw: &[u8]) -> bool {
+    if raw.is_empty() || raw.len() > 253 {
+        return false;
     }
-    if payload[0] != 0x16 || payload[1] != 0x03 {
+    for label in raw.split(|&b| b == b'.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        if label[0] == b'-' || label[label.len() - 1] == b'-' {
+            return false;
+        }
+        if !label.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-') {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn extract_tls_sni(payload: &[u8]) -> Option<String> {
+    if payload.len() < 44 || payload[0] != 0x16 || payload[1] != 0x03 || payload[2] > 0x04 {
         return None;
     }
     let rec_len = u16::from_be_bytes([payload[3], payload[4]]) as usize;
-    let end = (5 + rec_len).min(payload.len());
-    if end < 43 || payload[5] != 0x01 {
+    let rec_end = (5usize.checked_add(rec_len)?).min(payload.len());
+    if rec_end < 44 || payload[5] != 0x01 {
+        return None;
+    }
+    let hs_len = ((payload[6] as usize) << 16)
+        | ((payload[7] as usize) << 8)
+        | (payload[8] as usize);
+    let end = rec_end.min(9usize.checked_add(hs_len)?);
+    if end < 44 || payload[9] != 0x03 {
         return None;
     }
     let mut pos = 5 + 4 + 2 + 32;
@@ -159,23 +214,35 @@ pub fn extract_tls_sni(payload: &[u8]) -> Option<String> {
         return None;
     }
     let sid_len = payload[pos] as usize;
-    pos += 1 + sid_len;
+    if sid_len > 32 {
+        return None;
+    }
+    pos = pos.checked_add(1 + sid_len)?;
     if pos + 2 > end {
         return None;
     }
     let cs_len = u16::from_be_bytes([payload[pos], payload[pos + 1]]) as usize;
-    pos += 2 + cs_len;
+    if cs_len < 2 || cs_len % 2 != 0 {
+        return None;
+    }
+    pos = pos.checked_add(2 + cs_len)?;
     if pos + 1 > end {
         return None;
     }
     let comp_len = payload[pos] as usize;
-    pos += 1 + comp_len;
+    if comp_len == 0 {
+        return None;
+    }
+    pos = pos.checked_add(1 + comp_len)?;
     if pos + 2 > end {
         return None;
     }
     let ext_total = u16::from_be_bytes([payload[pos], payload[pos + 1]]) as usize;
     pos += 2;
-    let ext_end = pos.saturating_add(ext_total).min(end);
+    let ext_end = pos.checked_add(ext_total)?;
+    if ext_end > end {
+        return None;
+    }
     while pos + 4 <= ext_end {
         let ext_type = u16::from_be_bytes([payload[pos], payload[pos + 1]]);
         let ext_len = u16::from_be_bytes([payload[pos + 2], payload[pos + 3]]) as usize;
@@ -185,8 +252,11 @@ pub fn extract_tls_sni(payload: &[u8]) -> Option<String> {
         }
         if ext_type == 0x0000 && ext_len >= 5 {
             let list_len = u16::from_be_bytes([payload[pos], payload[pos + 1]]) as usize;
+            if list_len + 2 != ext_len {
+                break;
+            }
             let mut sp = pos + 2;
-            let s_end = sp.saturating_add(list_len).min(pos + ext_len);
+            let s_end = sp + list_len;
             while sp + 3 <= s_end {
                 let name_type = payload[sp];
                 let name_len = u16::from_be_bytes([payload[sp + 1], payload[sp + 2]]) as usize;
@@ -196,8 +266,10 @@ pub fn extract_tls_sni(payload: &[u8]) -> Option<String> {
                 }
                 if name_type == 0 && name_len > 0 && name_len <= 253 {
                     let raw = &payload[sp..sp + name_len];
-                    if raw.iter().all(|b| b.is_ascii_graphic()) {
-                        return Some(String::from_utf8_lossy(raw).to_ascii_lowercase());
+                    if is_valid_sni_host(raw) {
+                        return String::from_utf8(raw.to_vec())
+                            .ok()
+                            .map(|s| s.to_ascii_lowercase());
                     }
                 }
                 sp += name_len;

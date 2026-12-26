@@ -137,6 +137,14 @@ extern "system" {
     fn PostMessageW(h_wnd: isize, msg: u32, w_param: usize, l_param: isize) -> i32;
 }
 
+pub struct TrayUpdate(NotifyIconDataW);
+
+impl TrayUpdate {
+    pub fn send(self) -> bool {
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &self.0) != 0 }
+    }
+}
+
 pub struct TrayIcon {
     hwnd: isize,
     active_icon: isize,
@@ -154,9 +162,11 @@ impl TrayIcon {
             paused_icon,
             added: false,
         };
-        let nid = tray.build_nid(active_icon, tooltip);
-        let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
-        tray.added = ok != 0;
+        if active_icon != 0 {
+            let nid = tray.build_nid(active_icon, tooltip);
+            let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
+            tray.added = ok != 0;
+        }
         tray
     }
 
@@ -164,113 +174,55 @@ impl TrayIcon {
         self.active_icon
     }
 
-    pub fn update(&mut self, paused: bool, tooltip: &str) {
+    pub fn is_added(&self) -> bool {
+        self.added
+    }
+
+    pub fn re_add(&mut self, paused: bool, tooltip: &str) -> bool {
+        let icon = if paused && self.paused_icon != 0 {
+            self.paused_icon
+        } else {
+            self.active_icon
+        };
+        if icon == 0 {
+            self.added = false;
+            return false;
+        }
+        let nid = self.build_nid(icon, tooltip);
+        let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
+        self.added = ok != 0;
+        self.added
+    }
+
+    pub fn prepare_update(&self, paused: bool, tooltip: &str) -> Option<TrayUpdate> {
         if !self.added {
-            return;
+            return None;
         }
         let icon = if paused {
             self.paused_icon
         } else {
             self.active_icon
         };
-        let nid = self.build_nid(icon, tooltip);
-        unsafe {
-            Shell_NotifyIconW(NIM_MODIFY, &nid);
+        if icon == 0 {
+            return None;
         }
-    }
-
-    pub fn show_context_menu(
-        &self,
-        paused: bool,
-        is_windivert: bool,
-        env_mounted: bool,
-        current_kbps: u64,
-    ) {
-        let menu = unsafe { CreatePopupMenu() };
-        if menu == 0 {
-            return;
-        }
-        append_item(menu, MF_STRING, ID_MENU_SHOW, "顯示視窗");
-        unsafe {
-            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-        }
-        append_item(
-            menu,
-            MF_STRING,
-            ID_MENU_TOGGLE_PAUSE,
-            if paused { "恢復限速" } else { "暫停限速" },
-        );
-        for (id, kbps, label) in [
-            (ID_MENU_RATE_600, 600u64, "上限 0.6 Mbps"),
-            (ID_MENU_RATE_1200, 1200, "上限 1.2 Mbps"),
-            (ID_MENU_RATE_1800, 1800, "上限 1.8 Mbps"),
-            (ID_MENU_RATE_2200, 2200, "上限 2.2 Mbps"),
-            (ID_MENU_RATE_2500, 2500, "上限 2.5 Mbps"),
-            (ID_MENU_RATE_UNLIM, 0, "不限速"),
-        ] {
-            let flags = if current_kbps == kbps {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING
-            };
-            append_item(menu, flags, id, label);
-        }
-        if !is_windivert {
-            unsafe {
-                AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-            }
-            append_item(
-                menu,
-                if env_mounted {
-                    MF_STRING | MF_CHECKED
-                } else {
-                    MF_STRING
-                },
-                ID_MENU_TOGGLE_ENV,
-                if env_mounted {
-                    "解除系統代理"
-                } else {
-                    "掛載系統代理"
-                },
-            );
-        }
-        unsafe {
-            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-        }
-        append_item(
-            menu,
-            MF_STRING,
-            ID_MENU_EXIT,
-            if is_windivert {
-                "結束"
-            } else {
-                "結束並恢復直連"
-            },
-        );
-
-        let mut pt = Point { x: 0, y: 0 };
-        unsafe {
-            GetCursorPos(&mut pt);
-            SetForegroundWindow(self.hwnd);
-            TrackPopupMenu(
-                menu,
-                TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_LEFTBUTTON,
-                pt.x,
-                pt.y,
-                0,
-                self.hwnd,
-                std::ptr::null(),
-            );
-            PostMessageW(self.hwnd, 0, 0, 0);
-            DestroyMenu(menu);
-        }
+        Some(TrayUpdate(self.build_nid(icon, tooltip)))
     }
 
     fn build_nid(&self, icon: isize, tooltip: &str) -> NotifyIconDataW {
         let mut sz_tip = [0u16; 128];
-        let encoded: Vec<u16> = tooltip.encode_utf16().collect();
-        let copy_len = encoded.len().min(127);
-        sz_tip[..copy_len].copy_from_slice(&encoded[..copy_len]);
+        let mut pos = 0usize;
+        for ch in tooltip.chars() {
+            if ch == '\0' {
+                continue;
+            }
+            let needed = ch.len_utf16();
+            if pos + needed > 127 {
+                break;
+            }
+            ch.encode_utf16(&mut sz_tip[pos..pos + needed]);
+            pos += needed;
+        }
         NotifyIconDataW {
             cb_size: std::mem::size_of::<NotifyIconDataW>() as u32,
             h_wnd: self.hwnd,
@@ -311,6 +263,96 @@ impl Drop for TrayIcon {
     }
 }
 
+pub fn show_context_menu(
+    hwnd: isize,
+    paused: bool,
+    is_windivert: bool,
+    env_mounted: bool,
+    current_kbps: u64,
+) {
+    let menu = unsafe { CreatePopupMenu() };
+    if menu == 0 {
+        return;
+    }
+    append_item(menu, MF_STRING, ID_MENU_SHOW, "顯示視窗");
+    unsafe {
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+    }
+    append_item(
+        menu,
+        MF_STRING,
+        ID_MENU_TOGGLE_PAUSE,
+        if paused { "恢復限速" } else { "暫停限速" },
+    );
+    for (id, kbps, label) in [
+        (ID_MENU_RATE_600, 600u64, "上限 0.6 Mbps"),
+        (ID_MENU_RATE_1200, 1200, "上限 1.2 Mbps"),
+        (ID_MENU_RATE_1800, 1800, "上限 1.8 Mbps"),
+        (ID_MENU_RATE_2200, 2200, "上限 2.2 Mbps"),
+        (ID_MENU_RATE_2500, 2500, "上限 2.5 Mbps"),
+        (ID_MENU_RATE_UNLIM, 0, "不限速"),
+    ] {
+        let flags = if current_kbps == kbps {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        append_item(menu, flags, id, label);
+    }
+    if !is_windivert {
+        unsafe {
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        }
+        append_item(
+            menu,
+            if env_mounted {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            },
+            ID_MENU_TOGGLE_ENV,
+            if env_mounted {
+                "解除系統代理"
+            } else {
+                "掛載系統代理"
+            },
+        );
+    }
+    unsafe {
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+    }
+    append_item(
+        menu,
+        MF_STRING,
+        ID_MENU_EXIT,
+        if is_windivert {
+            "結束"
+        } else {
+            "結束並恢復直連"
+        },
+    );
+
+    let mut pt = Point { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut pt) } == 0 {
+        unsafe { DestroyMenu(menu) };
+        return;
+    }
+    unsafe {
+        SetForegroundWindow(hwnd);
+        TrackPopupMenu(
+            menu,
+            TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_LEFTBUTTON,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            std::ptr::null(),
+        );
+        PostMessageW(hwnd, 0, 0, 0);
+        DestroyMenu(menu);
+    }
+}
+
 fn append_item(menu: isize, flags: u32, id: usize, text: &str) {
     let w = wide(text);
     unsafe {
@@ -337,10 +379,11 @@ pub fn create_ramp_icon(paused: bool) -> isize {
         bmi_colors: [0],
     };
     let mut bits: *mut u8 = std::ptr::null_mut();
-    let hbm_color = unsafe {
-        CreateDIBSection(0, &bmi, 0, &mut bits, 0, 0)
-    };
+    let hbm_color = unsafe { CreateDIBSection(0, &bmi, 0, &mut bits, 0, 0) };
     if hbm_color == 0 || bits.is_null() {
+        if hbm_color != 0 {
+            unsafe { DeleteObject(hbm_color) };
+        }
         return 0;
     }
     let slice = unsafe { std::slice::from_raw_parts_mut(bits, (size * size * 4) as usize) };
@@ -396,6 +439,10 @@ pub fn create_ramp_icon(paused: bool) -> isize {
     }
     let mask_bytes = vec![0u8; ((size * size) / 8) as usize];
     let hbm_mask = unsafe { CreateBitmap(size, size, 1, 1, mask_bytes.as_ptr()) };
+    if hbm_mask == 0 {
+        unsafe { DeleteObject(hbm_color) };
+        return 0;
+    }
     let info = IconInfo {
         f_icon: 1,
         x_hotspot: 0,
@@ -405,9 +452,7 @@ pub fn create_ramp_icon(paused: bool) -> isize {
     };
     let hicon = unsafe { CreateIconIndirect(&info) };
     unsafe {
-        if hbm_mask != 0 {
-            DeleteObject(hbm_mask);
-        }
+        DeleteObject(hbm_mask);
         DeleteObject(hbm_color);
     }
     hicon

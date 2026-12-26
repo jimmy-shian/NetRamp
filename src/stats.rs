@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
-use crate::net_util::json_escape;
+use crate::net_util::{json_escape, lock_unpoison};
 use crate::proc_lookup::AiGroup;
 
 const RATE_SLOTS: usize = 10;
@@ -56,7 +56,7 @@ impl<const N: usize> RollingCounter<N> {
 
     fn sum(&mut self, now_ms: u64) -> u64 {
         self.advance(now_ms);
-        self.slots.iter().sum()
+        self.slots.iter().copied().fold(0u64, u64::saturating_add)
     }
 }
 
@@ -213,17 +213,26 @@ impl Stats {
         exe_name: &str,
         bypass: bool,
         now_ms: u64,
-    ) -> &'a mut TargetEntry {
+    ) -> Option<&'a mut TargetEntry> {
         let key = (group, target.to_string());
         if !targets.contains_key(&key) {
-            if targets.len() >= MAX_TARGETS {
-                if let Some(evict) = targets
+            while targets.len() >= MAX_TARGETS {
+                let evict = targets
                     .iter()
-                    .filter(|(_, v)| v.active_tunnels == 0)
+                    .filter(|(_, v)| v.active_tunnels == 0 && v.request_count == 0)
                     .min_by_key(|(_, v)| v.last_seen_ms)
-                    .map(|(k, _)| k.clone())
-                {
-                    targets.remove(&evict);
+                    .or_else(|| {
+                        targets
+                            .iter()
+                            .filter(|(_, v)| v.active_tunnels == 0)
+                            .min_by_key(|(_, v)| v.last_seen_ms)
+                    })
+                    .map(|(k, _)| k.clone());
+                match evict {
+                    Some(k) => {
+                        targets.remove(&k);
+                    }
+                    None => return None,
                 }
             }
             targets.insert(
@@ -244,35 +253,42 @@ impl Stats {
                 },
             );
         }
-        let entry = targets.get_mut(&key).unwrap();
+        let entry = targets.get_mut(&key)?;
         entry.last_seen_ms = now_ms;
         entry.bypass = bypass;
         if !exe_name.is_empty() && exe_name != "unknown" {
             entry.exe_name = exe_name.to_string();
         }
-        entry
+        Some(entry)
     }
 
     pub fn on_connection_start(&self, group: AiGroup, exe_name: &str, target: &str, bypass: bool) {
         self.total_connections.fetch_add(1, Ordering::Relaxed);
         self.active_tunnels.fetch_add(1, Ordering::Relaxed);
         let now_ms = self.now_ms();
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock_unpoison(&self.inner);
         let g = &mut inner.groups[group.idx()];
-        g.active_tunnels += 1;
+        g.active_tunnels = g.active_tunnels.saturating_add(1);
         g.request_count = g.request_count.saturating_add(1);
         g.req_per_min.add(now_ms, 1);
         g.pending_sec_reqs = g.pending_sec_reqs.saturating_add(1);
-        let entry = Self::ensure_target(&mut inner.targets, group, target, exe_name, bypass, now_ms);
-        entry.active_tunnels += 1;
-        entry.request_count = entry.request_count.saturating_add(1);
-        entry.req_per_min.add(now_ms, 1);
+        if let Some(entry) =
+            Self::ensure_target(&mut inner.targets, group, target, exe_name, bypass, now_ms)
+        {
+            entry.active_tunnels = entry.active_tunnels.saturating_add(1);
+            entry.request_count = entry.request_count.saturating_add(1);
+            entry.req_per_min.add(now_ms, 1);
+        }
     }
 
     pub fn on_connection_end(&self, group: AiGroup, target: &str) {
-        self.active_tunnels.fetch_sub(1, Ordering::Relaxed);
+        let _ = self
+            .active_tunnels
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                Some(v.saturating_sub(1))
+            });
         let now_ms = self.now_ms();
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock_unpoison(&self.inner);
         let g = &mut inner.groups[group.idx()];
         g.active_tunnels = g.active_tunnels.saturating_sub(1);
         if let Some(entry) = inner.targets.get_mut(&(group, target.to_string())) {
@@ -290,7 +306,7 @@ impl Stats {
             return;
         }
         let now_ms = self.now_ms();
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock_unpoison(&self.inner);
         if bypass {
             self.bypass_bytes.fetch_add(bytes, Ordering::Relaxed);
         } else {
@@ -300,9 +316,12 @@ impl Stats {
             g.upload_bytes = g.upload_bytes.saturating_add(bytes);
             g.upload_rate.add(now_ms, bytes);
         }
-        let entry = Self::ensure_target(&mut inner.targets, group, target, exe_name, bypass, now_ms);
-        entry.upload_bytes = entry.upload_bytes.saturating_add(bytes);
-        entry.upload_rate.add(now_ms, bytes);
+        if let Some(entry) =
+            Self::ensure_target(&mut inner.targets, group, target, exe_name, bypass, now_ms)
+        {
+            entry.upload_bytes = entry.upload_bytes.saturating_add(bytes);
+            entry.upload_rate.add(now_ms, bytes);
+        }
     }
 
     pub fn on_download(
@@ -317,7 +336,7 @@ impl Stats {
             return;
         }
         let now_ms = self.now_ms();
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock_unpoison(&self.inner);
         if bypass {
             self.bypass_bytes.fetch_add(bytes, Ordering::Relaxed);
         } else {
@@ -327,14 +346,17 @@ impl Stats {
             g.download_bytes = g.download_bytes.saturating_add(bytes);
             g.download_rate.add(now_ms, bytes);
         }
-        let entry = Self::ensure_target(&mut inner.targets, group, target, exe_name, bypass, now_ms);
-        entry.download_bytes = entry.download_bytes.saturating_add(bytes);
-        entry.download_rate.add(now_ms, bytes);
+        if let Some(entry) =
+            Self::ensure_target(&mut inner.targets, group, target, exe_name, bypass, now_ms)
+        {
+            entry.download_bytes = entry.download_bytes.saturating_add(bytes);
+            entry.download_rate.add(now_ms, bytes);
+        }
     }
 
     pub fn record_sample(&self) {
         let now_ms = self.now_ms();
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock_unpoison(&self.inner);
         let mut upload_bps = [0u64; 4];
         let mut reqs = [0u64; 4];
         for (i, g) in inner.groups.iter_mut().enumerate() {
@@ -348,9 +370,18 @@ impl Stats {
         inner.history.push_back(HistorySample { upload_bps, reqs });
     }
 
+    pub fn brief_snapshot(&self) -> (u64, u64, usize) {
+        let now_ms = self.now_ms();
+        let mut inner = lock_unpoison(&self.inner);
+        let up = inner.upload_rate.sum(now_ms);
+        let dl = inner.download_rate.sum(now_ms);
+        let tunnels = self.active_tunnels.load(Ordering::Relaxed);
+        (up, dl, tunnels)
+    }
+
     pub fn snapshot(&self) -> StatsSnapshot {
         let now_ms = self.now_ms();
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock_unpoison(&self.inner);
         let current_upload_bps = inner.upload_rate.sum(now_ms);
         let current_download_bps = inner.download_rate.sum(now_ms);
         let mut total_rpm = 0u64;
@@ -433,9 +464,14 @@ pub fn render_status_json(
     queued_waiters: usize,
     gate_waiting: usize,
 ) -> String {
+    let cps = if connect_per_sec.is_finite() && connect_per_sec > 0.0 {
+        connect_per_sec
+    } else {
+        0.0
+    };
     let mut s = String::with_capacity(2048);
     s.push_str(&format!(
-        "{{\"upload_kbps\":{upload_kbps},\"paused\":{paused},\"env_mounted\":{env_mounted},\"burst_bytes\":{burst_bytes},\"slice_bytes\":{slice_bytes},\"connect_per_sec\":{connect_per_sec:.2},\"current_upload_bps\":{},\"current_download_bps\":{},\"active_tunnels\":{},\"req_per_min\":{req_per_min},\"queued_waiters\":{queued_waiters},\"gate_waiting\":{gate_waiting},\"total_upload_bytes\":{},\"total_download_bytes\":{},\"bypass_bytes\":{},\"total_connections\":{},\"rejected_connections\":{},\"uptime_secs\":{},\"groups\":[",
+        "{{\"upload_kbps\":{upload_kbps},\"paused\":{paused},\"env_mounted\":{env_mounted},\"burst_bytes\":{burst_bytes},\"slice_bytes\":{slice_bytes},\"connect_per_sec\":{cps:.2},\"current_upload_bps\":{},\"current_download_bps\":{},\"active_tunnels\":{},\"req_per_min\":{req_per_min},\"queued_waiters\":{queued_waiters},\"gate_waiting\":{gate_waiting},\"total_upload_bytes\":{},\"total_download_bytes\":{},\"bypass_bytes\":{},\"total_connections\":{},\"rejected_connections\":{},\"uptime_secs\":{},\"groups\":[",
         snap.current_upload_bps,
         snap.current_download_bps,
         snap.active_tunnels,

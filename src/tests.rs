@@ -277,3 +277,203 @@ fn embedded_driver_sync_skips_identical_rewrite() {
     let _ = std::fs::remove_file(&file);
     let _ = std::fs::remove_dir(&dir);
 }
+
+#[test]
+fn gate_handles_tiny_and_invalid_rates_without_panic() {
+    let mut cfg = Config::default();
+    cfg.connect_per_sec = 1e-25;
+    cfg.connect_burst = 1.0;
+    cfg.gate_timeout = Duration::from_millis(80);
+    let gate = ConnectionGate::new(&cfg);
+    let _lease = gate.acquire("a.example.com").unwrap();
+    assert!(gate.acquire("b.example.com").is_err());
+    assert_eq!(gate.waiting(), 0);
+    gate.set_connect_per_sec(f64::NAN);
+    assert!(gate.connect_per_sec().is_finite());
+    gate.set_connect_per_sec(0.0);
+    assert_eq!(gate.connect_per_sec(), 0.0);
+    let _lease2 = gate.acquire("c.example.com").unwrap();
+}
+
+#[test]
+fn packet_rejects_fragments_bad_udp_and_strict_tls_sni() {
+    let mut ipv4_frag = vec![0u8; 40];
+    ipv4_frag[0] = 0x45;
+    ipv4_frag[2..4].copy_from_slice(&40u16.to_be_bytes());
+    ipv4_frag[6..8].copy_from_slice(&0x0001u16.to_be_bytes());
+    ipv4_frag[9] = 6;
+    assert!(parse_ip_packet(&ipv4_frag).is_none());
+
+    let mut ipv6_frag = vec![0u8; 68];
+    ipv6_frag[0] = 0x60;
+    ipv6_frag[4..6].copy_from_slice(&28u16.to_be_bytes());
+    ipv6_frag[6] = 44;
+    ipv6_frag[40] = 6;
+    ipv6_frag[42..44].copy_from_slice(&0x0008u16.to_be_bytes());
+    assert!(parse_ip_packet(&ipv6_frag).is_none());
+
+    let mut bad_udp = vec![0u8; 28];
+    bad_udp[0] = 0x45;
+    bad_udp[2..4].copy_from_slice(&28u16.to_be_bytes());
+    bad_udp[9] = 17;
+    bad_udp[24..26].copy_from_slice(&4u16.to_be_bytes());
+    assert!(parse_ip_packet(&bad_udp).is_none());
+
+    let mut lso = vec![0u8; 44];
+    lso[0] = 0x45;
+    lso[2..4].copy_from_slice(&0u16.to_be_bytes());
+    lso[9] = 6;
+    lso[32] = 0x50;
+    let parsed = parse_ip_packet(&lso).unwrap();
+    assert_eq!(parsed.payload_len, 4);
+
+    let bad_host = b"bad/host:name";
+    let mut sni_ext = Vec::new();
+    sni_ext.extend_from_slice(&0x0000u16.to_be_bytes());
+    let ext_len = (2 + 1 + 2 + bad_host.len()) as u16;
+    sni_ext.extend_from_slice(&ext_len.to_be_bytes());
+    sni_ext.extend_from_slice(&((1 + 2 + bad_host.len()) as u16).to_be_bytes());
+    sni_ext.push(0);
+    sni_ext.extend_from_slice(&(bad_host.len() as u16).to_be_bytes());
+    sni_ext.extend_from_slice(bad_host);
+    let mut ch = Vec::new();
+    ch.extend_from_slice(&[0x03, 0x03]);
+    ch.extend_from_slice(&[0x22; 32]);
+    ch.push(0);
+    ch.extend_from_slice(&2u16.to_be_bytes());
+    ch.extend_from_slice(&[0x13, 0x01]);
+    ch.push(1);
+    ch.push(0);
+    ch.extend_from_slice(&(sni_ext.len() as u16).to_be_bytes());
+    ch.extend_from_slice(&sni_ext);
+    let mut tls = Vec::new();
+    tls.push(0x16);
+    tls.extend_from_slice(&[0x03, 0x01]);
+    tls.extend_from_slice(&((4 + ch.len()) as u16).to_be_bytes());
+    tls.push(0x01);
+    let ch_len = ch.len() as u32;
+    tls.extend_from_slice(&[(ch_len >> 16) as u8, (ch_len >> 8) as u8, ch_len as u8]);
+    tls.extend_from_slice(&ch);
+    assert!(extract_tls_sni(&tls).is_none());
+}
+
+#[test]
+fn net_util_and_config_edge_cases() {
+    use crate::config::{resolve_burst_bytes, resolve_slice_bytes, MAX_BURST_BYTES, MAX_SLICE_BYTES};
+    use crate::net_util::{is_private_ip, refill_tokens};
+
+    assert!(is_self_addr(
+        "[::ffff:127.0.0.1]:18888".parse().unwrap(),
+        "127.0.0.1:18888".parse().unwrap()
+    ));
+    assert!(is_private_ip("100.64.0.1".parse().unwrap()));
+    assert!(parse_host_port("example.com:+80", 80).is_err());
+    assert!(parse_host_port("[example.com]:80", 80).is_err());
+    assert!(parse_host_port("a:b:c", 80).is_err());
+
+    let now = Instant::now();
+    let mut tokens = 0.0;
+    let mut last = now;
+    refill_tokens(&mut tokens, &mut last, now, f64::NAN, 100.0);
+    assert_eq!(tokens, 100.0);
+    refill_tokens(&mut tokens, &mut last, now, f64::INFINITY, 100.0);
+    assert_eq!(tokens, 100.0);
+
+    assert_eq!(resolve_burst_bytes(f64::NAN, 0), 64 * 1024);
+    assert_eq!(resolve_burst_bytes(1000.0, usize::MAX), MAX_BURST_BYTES);
+    assert_eq!(resolve_slice_bytes(1000.0, MAX_BURST_BYTES, usize::MAX), MAX_SLICE_BYTES);
+}
+
+#[test]
+fn stats_saturating_and_target_cap() {
+    let stats = Stats::new();
+    stats.on_connection_end(AiGroup::Agy, "missing:443");
+    assert_eq!(stats.snapshot().active_tunnels, 0);
+    for i in 0..300 {
+        stats.on_connection_start(AiGroup::Agy, "agy.exe", &format!("h{i}.example:443"), false);
+    }
+    let snap = stats.snapshot();
+    assert_eq!(snap.active_tunnels, 300);
+    assert!(snap.targets.len() <= 24);
+}
+
+#[test]
+fn limiter_unlimited_paused_and_concurrent_shutdown() {
+    let mut cfg = Config::default();
+    cfg.upload_kbps = 0;
+    let lim = RampLimiter::new(&cfg);
+    let mut flow = lim.new_flow("agy");
+    assert_eq!(lim.acquire(&mut flow, 128 * 1024), 128 * 1024);
+
+    let l1 = Arc::clone(&lim);
+    let l2 = Arc::clone(&lim);
+    let t1 = thread::spawn(move || l1.shutdown());
+    let t2 = thread::spawn(move || l2.shutdown());
+    t1.join().unwrap();
+    t2.join().unwrap();
+    assert_eq!(lim.acquire(&mut flow, 1024), 0);
+}
+
+#[test]
+fn env_backup_encoding_roundtrip() {
+    crate::env_proxy::test_backup_roundtrip();
+}
+
+#[test]
+fn external_browsers_do_not_inherit_ai_group() {
+    use crate::proc_lookup::{is_excluded_browser, resolve_group_for_test};
+
+    let parents = [(10u32, 0u32, "agy.exe"), (11, 0, "Antigravity.exe"), (12, 0, "language_server.exe")];
+    let browsers = [
+        "chrome.exe",
+        "Chrome.EXE",
+        "msedge.exe",
+        "firefox.exe",
+        "brave.exe",
+        "opera.exe",
+        "vivaldi.exe",
+    ];
+    for (pi, &(parent_pid, parent_ppid, parent_name)) in parents.iter().enumerate() {
+        for (bi, &browser) in browsers.iter().enumerate() {
+            assert!(is_excluded_browser(browser));
+            let pid = 1000 + (pi as u32) * 20 + bi as u32;
+            let entries = [(parent_pid, parent_ppid, parent_name), (pid, parent_pid, browser)];
+            assert_eq!(
+                resolve_group_for_test(&entries, pid),
+                AiGroup::Other,
+                "{browser} under {parent_name}"
+            );
+        }
+    }
+
+    assert_eq!(
+        resolve_group_for_test(&[(10, 0, "agy.exe"), (20, 10, "node.exe")], 20),
+        AiGroup::Agy
+    );
+    assert_eq!(
+        resolve_group_for_test(&[(10, 0, "claude.exe"), (20, 10, "python.exe")], 20),
+        AiGroup::Claude
+    );
+    assert_eq!(
+        resolve_group_for_test(&[(10, 0, "codex.exe"), (20, 10, "powershell.exe")], 20),
+        AiGroup::Codex
+    );
+    assert_eq!(
+        resolve_group_for_test(&[(1, 2, "a.exe"), (2, 1, "b.exe")], 1),
+        AiGroup::Other
+    );
+}
+
+#[test]
+fn stats_brief_snapshot_matches_full_snapshot() {
+    let stats = Stats::new();
+    stats.on_connection_start(AiGroup::Agy, "agy.exe", "a.example:443", false);
+    stats.on_upload(AiGroup::Agy, "agy.exe", "a.example:443", 4096, false);
+    stats.on_download(AiGroup::Agy, "agy.exe", "a.example:443", 8192, false);
+    let (up, dl, tunnels) = stats.brief_snapshot();
+    let full = stats.snapshot();
+    assert_eq!(up, full.current_upload_bps);
+    assert_eq!(dl, full.current_download_bps);
+    assert_eq!(tunnels, full.active_tunnels);
+    assert_eq!(tunnels, 1);
+}

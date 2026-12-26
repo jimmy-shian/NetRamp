@@ -1,6 +1,12 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+pub const MAX_UPLOAD_KBPS: u64 = 10_000_000;
+pub const MAX_BURST_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_SLICE_BYTES: usize = 1024 * 1024;
+pub const MIN_POSITIVE_CONNECT_PER_SEC: f64 = 1e-3;
+pub const MAX_CONNECT_PER_SEC: f64 = 1_000_000.0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunMode {
     Proxy,
@@ -49,7 +55,7 @@ impl Default for Config {
             connect_timeout: Duration::from_millis(20_000),
             gate_timeout: Duration::from_millis(30_000),
             bypass_hosts: Vec::new(),
-            mount_env: true,
+            mount_env: !cfg!(feature = "portable"),
             headless: false,
             start_hidden: false,
         }
@@ -57,14 +63,14 @@ impl Default for Config {
 }
 
 pub fn kbps_to_bps(kbps: u64) -> f64 {
-    (kbps as f64) * 1000.0 / 8.0
+    (kbps as f64) * 125.0
 }
 
 pub fn resolve_burst_bytes(rate_bps: f64, configured: usize) -> usize {
     if configured > 0 {
-        return configured.max(512);
+        return configured.clamp(512, MAX_BURST_BYTES);
     }
-    if rate_bps <= 0.0 {
+    if !(rate_bps > 0.0) || !rate_bps.is_finite() {
         return 64 * 1024;
     }
     let auto = (rate_bps * 0.04).round() as usize;
@@ -73,8 +79,8 @@ pub fn resolve_burst_bytes(rate_bps: f64, configured: usize) -> usize {
 
 pub fn resolve_slice_bytes(rate_bps: f64, burst_bytes: usize, configured: usize) -> usize {
     let raw = if configured > 0 {
-        configured.max(256)
-    } else if rate_bps <= 0.0 {
+        configured.clamp(256, MAX_SLICE_BYTES)
+    } else if !(rate_bps > 0.0) || !rate_bps.is_finite() {
         32 * 1024
     } else {
         let auto = (rate_bps * 0.007).round() as usize;
