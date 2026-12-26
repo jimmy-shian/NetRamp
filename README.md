@@ -8,7 +8,7 @@
 ## 功能特色
 
 - 零外部 Rust 套件：純 Rust `std` 與 Windows 系統 API，單一可攜執行檔約 800 KB。
-- 免安裝單檔：`WinDivert.dll` 與 `WinDivert64.sys` 內嵌於執行檔內，首次啟動釋放一次至 `%LOCALAPPDATA%\NetRamp\driver\2.2.2\`，後續雜湊相符不重複寫入。
+- 免安裝單檔：`WinDivert.dll` 與 `WinDivert64.sys` 內嵌於執行檔內，首次啟動釋放一次至 `%ProgramFiles%\NetRamp\driver\2.2.2\`，後續完整位元組相符不重複寫入。
 - AI 分道公平排隊：透過 `GetExtendedTcpTable`、`GetExtendedUdpTable` 與行程樹回溯（最長 8 層）自動歸類 `AGY`、`Claude`、`Codex`，依虛擬時間公平共享上限。
 - 僅限 AI 上行、保護下載與內網：`WinDivert` 核心過濾器只攔截外送 TCP payload 與非 DNS/NTP 的 UDP 封包；純 TCP ACK、SYN/FIN/RST、loopback、私有內網與下載封包皆不阻擋。下載數據採被動 `WINDIVERT_FLAG_SNIFF` 旁路統計。
 - 免解密網域辨識：封包層模式直接讀取 TLS ClientHello SNI 明文主機名（無 MITM、無憑證）。

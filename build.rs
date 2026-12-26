@@ -5,8 +5,6 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=vendor/windivert/x64/WinDivert.dll");
-    println!("cargo:rerun-if-changed=vendor/windivert/x64/WinDivert64.sys");
 
     if env::var_os("CARGO_FEATURE_PORTABLE").is_none() {
         return;
@@ -14,6 +12,11 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("x86_64") {
+        panic!("portable NetRampApp requires x86_64 windows target");
+    }
+    println!("cargo:rerun-if-changed=vendor/windivert/x64/WinDivert.dll");
+    println!("cargo:rerun-if-changed=vendor/windivert/x64/WinDivert64.sys");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR missing"));
     let ico_path = out_dir.join("netramp.ico");
@@ -37,7 +40,9 @@ fn main() {
         .expect("failed to execute rc.exe");
     assert!(status.success(), "rc.exe failed with status {status}");
 
-    println!("cargo:rustc-link-arg-bin=NetRampApp=/MANIFEST:NO");
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bin=NetRampApp=/MANIFEST:NO");
+    }
     println!(
         "cargo:rustc-link-arg-bin=NetRampApp={}",
         res_path.display()
@@ -69,22 +74,45 @@ const MANIFEST_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="y
 </assembly>
 "#;
 
+fn parse_sdk_version(p: &Path) -> Vec<u32> {
+    p.file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.split('.').filter_map(|x| x.parse::<u32>().ok()).collect())
+        .unwrap_or_default()
+}
+
 fn find_rc_exe() -> Option<PathBuf> {
-    if Command::new("rc.exe").arg("/?").output().is_ok() {
-        return Some(PathBuf::from("rc.exe"));
+    if let Ok(sdk_dir) = env::var("WindowsSdkDir") {
+        let sdk_ver = env::var("WindowsSDKVersion").unwrap_or_default();
+        let trimmed = sdk_ver.trim_end_matches(|c| c == '\\' || c == '/');
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(&sdk_dir)
+                .join("bin")
+                .join(trimmed)
+                .join("x64")
+                .join("rc.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
     }
     let kits_bin = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
     let mut versions: Vec<PathBuf> = fs::read_dir(kits_bin)
-        .ok()?
+        .ok()
+        .into_iter()
+        .flatten()
         .filter_map(|e| e.ok().map(|x| x.path()))
         .filter(|p| p.is_dir())
         .collect();
-    versions.sort();
+    versions.sort_by_key(|p| parse_sdk_version(p));
     for ver in versions.into_iter().rev() {
         let candidate = ver.join("x64").join("rc.exe");
         if candidate.is_file() {
             return Some(candidate);
         }
+    }
+    if Command::new("rc.exe").arg("/?").output().is_ok_and(|o| !o.stdout.is_empty() || !o.stderr.is_empty()) {
+        return Some(PathBuf::from("rc.exe"));
     }
     None
 }

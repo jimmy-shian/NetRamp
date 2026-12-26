@@ -1,8 +1,4 @@
 @echo off
-chcp 65001 >nul
-set "HTTP_PROXY=http://127.0.0.1:18888"
-set "HTTPS_PROXY=http://127.0.0.1:18888"
-set "ALL_PROXY=http://127.0.0.1:18888"
-set "NO_PROXY=localhost,127.0.0.1,::1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12"
+setlocal
 start "" explorer.exe shell:AppsFolder\Claude_pzs8sxrjxfjjc!Claude
-exit /b 0
+exit /b %errorlevel%
