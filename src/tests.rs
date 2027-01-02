@@ -477,3 +477,261 @@ fn stats_brief_snapshot_matches_full_snapshot() {
     assert_eq!(tunnels, full.active_tunnels);
     assert_eq!(tunnels, 1);
 }
+
+#[test]
+fn custom_rate_parser_and_formatter() {
+    use crate::config::{format_rate_input_mbps, parse_custom_rate_kbps, MAX_UPLOAD_KBPS};
+
+    assert_eq!(parse_custom_rate_kbps("0").unwrap(), 0);
+    assert_eq!(parse_custom_rate_kbps("1.5").unwrap(), 1500);
+    assert_eq!(parse_custom_rate_kbps(" 3 ").unwrap(), 3000);
+    assert_eq!(parse_custom_rate_kbps("0.8m").unwrap(), 800);
+    assert_eq!(parse_custom_rate_kbps("2.25Mbps").unwrap(), 2250);
+    assert_eq!(parse_custom_rate_kbps("950k").unwrap(), 950);
+    assert_eq!(parse_custom_rate_kbps("1200 kbps").unwrap(), 1200);
+    assert!(parse_custom_rate_kbps("").is_err());
+    assert!(parse_custom_rate_kbps("-1").is_err());
+    assert!(parse_custom_rate_kbps("abc").is_err());
+    assert!(parse_custom_rate_kbps("0.0001").is_err());
+    assert!(parse_custom_rate_kbps("NaN").is_err());
+    assert!(parse_custom_rate_kbps("inf").is_err());
+    assert!(parse_custom_rate_kbps(&(MAX_UPLOAD_KBPS / 1000 + 1).to_string()).is_err());
+
+    assert_eq!(format_rate_input_mbps(0), "0");
+    assert_eq!(format_rate_input_mbps(1000), "1");
+    assert_eq!(format_rate_input_mbps(1800), "1.8");
+    assert_eq!(format_rate_input_mbps(2250), "2.25");
+    assert_eq!(format_rate_input_mbps(850), "0.85");
+    assert_eq!(format_rate_input_mbps(1234), "1.234");
+}
+
+#[test]
+fn speedtest_probe_and_rate_helpers() {
+    use crate::speedtest::{
+        classify_winhttp_error, compute_rolling_bps, evaluate_http_probe, ConnectivityStatus,
+        SpeedTestController, SpeedTestPhase, StepStatus,
+    };
+    use std::collections::VecDeque;
+
+    let ctrl = SpeedTestController::new();
+    let snap = ctrl.snapshot();
+    assert!(!snap.running);
+    assert_eq!(snap.phase, SpeedTestPhase::Idle);
+    assert_eq!(snap.connectivity, ConnectivityStatus::Unknown);
+    assert!(snap.samples.is_empty());
+
+    assert_eq!(
+        evaluate_http_probe(204, &[], true).0,
+        ConnectivityStatus::Online
+    );
+    assert_eq!(
+        evaluate_http_probe(302, &[], true).0,
+        ConnectivityStatus::CaptivePortal
+    );
+    assert_eq!(
+        evaluate_http_probe(200, b"<html>login</html>", true).1,
+        StepStatus::Warn
+    );
+    assert_eq!(
+        evaluate_http_probe(200, b"Microsoft Connect Test", false).0,
+        ConnectivityStatus::Online
+    );
+    assert_eq!(
+        evaluate_http_probe(200, b"wifi portal", false).0,
+        ConnectivityStatus::CaptivePortal
+    );
+    assert_eq!(
+        evaluate_http_probe(503, &[], true).0,
+        ConnectivityStatus::Offline
+    );
+
+    assert_eq!(classify_winhttp_error(12007).0, ConnectivityStatus::DnsError);
+    assert_eq!(classify_winhttp_error(12002).0, ConnectivityStatus::Timeout);
+    assert_eq!(
+        classify_winhttp_error(12175).0,
+        ConnectivityStatus::CaptivePortal
+    );
+    assert_eq!(classify_winhttp_error(12029).0, ConnectivityStatus::Offline);
+
+    let t0 = Instant::now();
+    let mut win = VecDeque::new();
+    assert_eq!(compute_rolling_bps(&win, t0), 0);
+    win.push_back((t0, 50_000));
+    win.push_back((t0 + Duration::from_millis(500), 50_000));
+    let bps = compute_rolling_bps(&win, t0 + Duration::from_millis(500));
+    assert_eq!(bps, 200_000);
+}
+
+#[test]
+#[ignore]
+fn live_speedtest_end_to_end() {
+    use crate::speedtest::{ConnectivityStatus, SpeedTestController, SpeedTestMode, StepStatus};
+
+    let ctrl = SpeedTestController::new();
+    assert!(ctrl.start(SpeedTestMode::ConnectivityOnly));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while ctrl.is_running() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(100));
+    }
+    let probe = ctrl.snapshot();
+    println!(
+        "PROBE conn={:?} rtt={:?}ms steps={:?}",
+        probe.connectivity,
+        probe.latency_ms,
+        probe
+            .steps
+            .iter()
+            .map(|s| format!("{}:{:?}:{}:{}", s.label, s.status, s.metric, s.detail))
+            .collect::<Vec<_>>()
+    );
+    assert!(!probe.running);
+    assert_eq!(probe.connectivity, ConnectivityStatus::Online);
+    assert!(probe.latency_ms.is_some());
+
+    assert!(ctrl.start(SpeedTestMode::Full));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while ctrl.is_running() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(200));
+    }
+    let full = ctrl.snapshot();
+    println!(
+        "FULL conn={:?} rtt={:?}ms down_avg={}B/s down_peak={}B/s down_bytes={} up_avg={}B/s up_peak={}B/s up_bytes={} samples={}",
+        full.connectivity,
+        full.latency_ms,
+        full.avg_down_bps,
+        full.peak_down_bps,
+        full.down_bytes,
+        full.avg_up_bps,
+        full.peak_up_bps,
+        full.up_bytes,
+        full.samples.len()
+    );
+    for s in &full.steps {
+        println!("  STEP {} [{:?}] {} | {}", s.label, s.status, s.metric, s.detail);
+    }
+    assert!(!full.running);
+    assert_eq!(full.connectivity, ConnectivityStatus::Online);
+    assert_eq!(full.steps[2].status, StepStatus::Ok);
+    assert_eq!(full.steps[3].status, StepStatus::Ok);
+    assert!(full.avg_down_bps > 0);
+    assert!(full.avg_up_bps > 0);
+    assert!(full.samples.len() >= 5);
+}
+
+#[test]
+fn agent_rules_classification_and_tsv_roundtrip() {
+    use crate::proc_lookup::{
+        classify_agent, normalize_custom_exe_name, resolve_identity_for_test, AgentId,
+        MonitorRules,
+    };
+
+    assert_eq!(classify_agent("opencode.exe"), Some(AgentId::OpenCode));
+    assert_eq!(classify_agent("opencode-cli.exe"), Some(AgentId::OpenCode));
+    assert_eq!(classify_agent("cline.exe"), Some(AgentId::Cline));
+    assert_eq!(classify_agent("Cursor.exe"), Some(AgentId::Cursor));
+    assert_eq!(classify_agent("windsurf.exe"), Some(AgentId::Windsurf));
+    assert_eq!(classify_agent("aider.exe"), Some(AgentId::Aider));
+    assert_eq!(classify_agent("gemini.exe"), Some(AgentId::Gemini));
+    assert_eq!(classify_agent("copilot.exe"), Some(AgentId::Copilot));
+    assert_eq!(classify_agent("kilocode.exe"), Some(AgentId::Roo));
+    assert_eq!(classify_agent("chrome.exe"), None);
+
+    let mut rules = MonitorRules::default();
+    assert!(rules.is_agent_enabled(AgentId::Agy));
+    assert!(rules.is_agent_enabled(AgentId::OpenCode));
+    assert!(rules.is_agent_enabled(AgentId::Cline));
+    assert!(!rules.is_agent_enabled(AgentId::Cursor));
+
+    let opencode_child = resolve_identity_for_test(
+        &[(10, 0, "opencode.exe"), (20, 10, "node.exe")],
+        20,
+        &rules,
+    );
+    assert!(opencode_child.monitored);
+    assert_eq!(opencode_child.group, AiGroup::Other);
+
+    rules.enabled_agents[AgentId::Claude.idx()] = false;
+    let disabled_claude_in_agy = resolve_identity_for_test(
+        &[(1, 0, "Antigravity.exe"), (2, 1, "claude.exe"), (3, 2, "node.exe")],
+        3,
+        &rules,
+    );
+    assert!(!disabled_claude_in_agy.monitored);
+
+    assert_eq!(normalize_custom_exe_name(" Python ").unwrap(), "python.exe");
+    assert!(normalize_custom_exe_name("bad/path.exe").is_err());
+    assert!(normalize_custom_exe_name("netrampapp.exe").is_err());
+
+    rules.custom_exes.push("chrome.exe".to_string());
+    let custom_chrome = resolve_identity_for_test(&[(50, 0, "chrome.exe")], 50, &rules);
+    assert!(custom_chrome.monitored);
+    assert_eq!(custom_chrome.group, AiGroup::Other);
+
+    let encoded = format!("{}\ngarbage_line\n", rules.encode_tsv());
+    let decoded = MonitorRules::decode_tsv(&encoded);
+    assert_eq!(decoded, rules);
+}
+
+#[test]
+fn app_usage_tracks_and_sorts_active_apps() {
+    let stats = Stats::new();
+    stats.record_app_upload("discord.exe", 5000);
+    stats.record_app_download_try("chrome.exe", 40_000);
+    stats.record_app_upload("steam.exe", 20_000);
+    let snap = stats.app_usage_snapshot();
+    assert_eq!(snap.len(), 3);
+    assert_eq!(snap[0].exe_name, "steam.exe");
+    assert_eq!(snap[1].exe_name, "discord.exe");
+    assert_eq!(snap[2].exe_name, "chrome.exe");
+    assert!(snap[0].active);
+    assert_eq!(snap[2].download_bytes, 40_000);
+    stats.clear_app_usage();
+    assert!(stats.app_usage_snapshot().is_empty());
+}
+
+#[test]
+fn stats_tracks_per_agent_lanes_and_custom_bucket() {
+    use crate::proc_lookup::{AgentId, CUSTOM_BUCKET_IDX};
+
+    let stats = Stats::new();
+    stats.on_connection_start_agent(
+        AiGroup::Other,
+        Some(AgentId::OpenCode),
+        "opencode.exe",
+        "api.opencode.ai:443",
+        false,
+    );
+    stats.on_upload_agent(
+        AiGroup::Other,
+        Some(AgentId::OpenCode),
+        "opencode.exe",
+        "api.opencode.ai:443",
+        10_000,
+        false,
+    );
+    stats.on_connection_start_agent(
+        AiGroup::Other,
+        None,
+        "python.exe",
+        "pypi.org:443",
+        false,
+    );
+    stats.on_upload_agent(
+        AiGroup::Other,
+        None,
+        "python.exe",
+        "pypi.org:443",
+        4_000,
+        false,
+    );
+    stats.record_sample();
+    let snap = stats.snapshot();
+    assert_eq!(snap.lanes[AgentId::OpenCode.idx()].upload_bytes, 10_000);
+    assert_eq!(snap.lanes[AgentId::OpenCode.idx()].active_tunnels, 1);
+    assert_eq!(snap.lanes[CUSTOM_BUCKET_IDX].upload_bytes, 4_000);
+    let last = snap.history.last().unwrap();
+    assert_eq!(last.lane_reqs[AgentId::OpenCode.idx()], 1);
+    assert_eq!(last.lane_reqs[CUSTOM_BUCKET_IDX], 1);
+    assert_eq!(snap.targets.iter().find(|t| t.exe_name == "opencode.exe").unwrap().agent, Some(AgentId::OpenCode));
+    assert_eq!(snap.targets.iter().find(|t| t.exe_name == "python.exe").unwrap().agent, None);
+}

@@ -8,6 +8,7 @@ pub mod net_util;
 pub mod packet;
 pub mod proc_lookup;
 pub mod proxy;
+pub mod speedtest;
 pub mod stats;
 pub mod tray;
 pub mod windivert;

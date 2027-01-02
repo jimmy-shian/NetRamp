@@ -1,9 +1,12 @@
 use std::collections::HashMap;
+use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::net_util::{canonical_ip, lock_unpoison};
+use crate::net_util::{canonical_ip, lock_unpoison, wide};
 
 const AF_INET: u32 = 2;
 const AF_INET6: u32 = 23;
@@ -15,6 +18,248 @@ const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
 const INVALID_HANDLE_VALUE: isize = -1;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const MAX_TABLE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CUSTOM_RULES: usize = 32;
+const MOVEFILE_REPLACE_EXISTING: u32 = 0x0001;
+const MOVEFILE_WRITE_THROUGH: u32 = 0x0008;
+static SETTINGS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AgentId {
+    Agy,
+    Claude,
+    Codex,
+    OpenCode,
+    Cline,
+    Cursor,
+    Windsurf,
+    Aider,
+    Gemini,
+    Copilot,
+    Roo,
+}
+
+pub const CUSTOM_BUCKET_IDX: usize = AgentId::ALL.len();
+pub const AGENT_BUCKET_COUNT: usize = AgentId::ALL.len() + 1;
+
+impl AgentId {
+    pub const ALL: [AgentId; 11] = [
+        AgentId::Agy,
+        AgentId::Claude,
+        AgentId::Codex,
+        AgentId::OpenCode,
+        AgentId::Cline,
+        AgentId::Cursor,
+        AgentId::Windsurf,
+        AgentId::Aider,
+        AgentId::Gemini,
+        AgentId::Copilot,
+        AgentId::Roo,
+    ];
+
+    pub fn idx(self) -> usize {
+        match self {
+            AgentId::Agy => 0,
+            AgentId::Claude => 1,
+            AgentId::Codex => 2,
+            AgentId::OpenCode => 3,
+            AgentId::Cline => 4,
+            AgentId::Cursor => 5,
+            AgentId::Windsurf => 6,
+            AgentId::Aider => 7,
+            AgentId::Gemini => 8,
+            AgentId::Copilot => 9,
+            AgentId::Roo => 10,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            AgentId::Agy => "agy",
+            AgentId::Claude => "claude",
+            AgentId::Codex => "codex",
+            AgentId::OpenCode => "opencode",
+            AgentId::Cline => "cline",
+            AgentId::Cursor => "cursor",
+            AgentId::Windsurf => "windsurf",
+            AgentId::Aider => "aider",
+            AgentId::Gemini => "gemini",
+            AgentId::Copilot => "copilot",
+            AgentId::Roo => "roo",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AgentId::Agy => "AGY",
+            AgentId::Claude => "Claude",
+            AgentId::Codex => "Codex",
+            AgentId::OpenCode => "OpenCode",
+            AgentId::Cline => "Cline",
+            AgentId::Cursor => "Cursor",
+            AgentId::Windsurf => "Windsurf",
+            AgentId::Aider => "Aider",
+            AgentId::Gemini => "Gemini CLI",
+            AgentId::Copilot => "Copilot",
+            AgentId::Roo => "Roo / Kilo",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            AgentId::Agy => "agy.exe",
+            AgentId::Claude => "claude.exe",
+            AgentId::Codex => "codex / chatgpt",
+            AgentId::OpenCode => "opencode.exe",
+            AgentId::Cline => "cline.exe",
+            AgentId::Cursor => "cursor.exe",
+            AgentId::Windsurf => "windsurf.exe",
+            AgentId::Aider => "aider.exe",
+            AgentId::Gemini => "gemini.exe",
+            AgentId::Copilot => "copilot.exe",
+            AgentId::Roo => "roo / kilo",
+        }
+    }
+
+    pub fn default_enabled(self) -> bool {
+        matches!(
+            self,
+            AgentId::Agy | AgentId::Claude | AgentId::Codex | AgentId::OpenCode | AgentId::Cline
+        )
+    }
+
+    pub fn group(self) -> AiGroup {
+        match self {
+            AgentId::Agy => AiGroup::Agy,
+            AgentId::Claude => AiGroup::Claude,
+            AgentId::Codex => AiGroup::Codex,
+            _ => AiGroup::Other,
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|a| a.key().eq_ignore_ascii_case(key))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MonitorRules {
+    pub enabled_agents: [bool; AgentId::ALL.len()],
+    pub custom_exes: Vec<String>,
+}
+
+impl Default for MonitorRules {
+    fn default() -> Self {
+        let mut enabled_agents = [false; AgentId::ALL.len()];
+        for agent in AgentId::ALL {
+            enabled_agents[agent.idx()] = agent.default_enabled();
+        }
+        Self {
+            enabled_agents,
+            custom_exes: Vec::new(),
+        }
+    }
+}
+
+impl MonitorRules {
+    pub fn is_agent_enabled(&self, agent: AgentId) -> bool {
+        self.enabled_agents[agent.idx()]
+    }
+
+    pub fn enabled_agent_count(&self) -> usize {
+        self.enabled_agents.iter().filter(|&&v| v).count()
+    }
+
+    pub fn has_custom_exe(&self, exe_name: &str) -> bool {
+        let lower = exe_name.trim().to_ascii_lowercase();
+        self.custom_exes.iter().any(|c| c == &lower)
+    }
+
+    pub fn is_exe_monitored(&self, exe_name: &str) -> bool {
+        if self.has_custom_exe(exe_name) {
+            return true;
+        }
+        if let Some(agent) = classify_agent(exe_name) {
+            return self.is_agent_enabled(agent);
+        }
+        false
+    }
+
+    pub fn encode_tsv(&self) -> String {
+        let mut out = String::new();
+        for agent in AgentId::ALL {
+            let v = if self.enabled_agents[agent.idx()] { "1" } else { "0" };
+            out.push_str(&format!("agent\t{}\t{v}\n", agent.key()));
+        }
+        for exe in &self.custom_exes {
+            out.push_str(&format!("custom\t{exe}\n"));
+        }
+        out
+    }
+
+    pub fn decode_tsv(raw: &str) -> Self {
+        let mut rules = Self::default();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut parts = trimmed.split('\t');
+            match parts.next() {
+                Some("agent") => {
+                    if let (Some(key), Some(val)) = (parts.next(), parts.next()) {
+                        if let Some(agent) = AgentId::from_key(key) {
+                            rules.enabled_agents[agent.idx()] = val == "1" || val.eq_ignore_ascii_case("true");
+                        }
+                    }
+                }
+                Some("custom") => {
+                    if let Some(exe) = parts.next() {
+                        if let Ok(norm) = normalize_custom_exe_name(exe) {
+                            if rules.custom_exes.len() < MAX_CUSTOM_RULES
+                                && !rules.custom_exes.iter().any(|c| c == &norm)
+                            {
+                                rules.custom_exes.push(norm);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        rules.custom_exes.sort();
+        rules
+    }
+}
+
+pub fn normalize_custom_exe_name(input: &str) -> Result<String, String> {
+    let raw = input.trim();
+    if raw.is_empty() {
+        return Err("請輸入程式名稱".to_string());
+    }
+    if raw.chars().any(|c| {
+        matches!(
+            c,
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\t'
+        ) || c.is_whitespace()
+            || c.is_ascii_control()
+    }) {
+        return Err("格式無效，請輸入行程名稱如 python.exe".to_string());
+    }
+    let mut lower = raw.to_ascii_lowercase();
+    if !lower.contains('.') {
+        lower.push_str(".exe");
+    }
+    if lower.starts_with('.') || lower.len() > 128 {
+        return Err("程式名稱格式或長度無效".to_string());
+    }
+    if matches!(
+        lower.as_str(),
+        "netramp.exe" | "netrampapp.exe" | "網路匝道.exe" | "unknown"
+    ) {
+        return Err("不可將本程式加入監控".to_string());
+    }
+    Ok(lower)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AiGroup {
@@ -63,7 +308,19 @@ impl AiGroup {
 #[derive(Clone, Debug)]
 pub struct ClientIdentity {
     pub group: AiGroup,
+    pub agent: Option<AgentId>,
     pub exe_name: String,
+    pub monitored: bool,
+}
+
+impl ClientIdentity {
+    pub fn lane_idx(&self) -> usize {
+        self.agent.map(|a| a.idx()).unwrap_or(CUSTOM_BUCKET_IDX)
+    }
+
+    pub fn display_label(&self) -> &'static str {
+        self.agent.map(|a| a.label()).unwrap_or("自訂")
+    }
 }
 
 #[repr(C)]
@@ -143,6 +400,7 @@ extern "system" {
     fn Process32FirstW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
     fn Process32NextW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
     fn CloseHandle(h_object: isize) -> i32;
+    fn MoveFileExW(existing: *const u16, new_file: *const u16, flags: u32) -> i32;
 }
 
 struct HandleGuard(isize);
@@ -169,6 +427,51 @@ struct ProcCache {
 
 pub struct ProcessClassifier {
     cache: Mutex<ProcCache>,
+    rules: Mutex<MonitorRules>,
+    rules_version: AtomicU64,
+    settings_file: PathBuf,
+}
+
+fn default_settings_path() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|p| p.join("NetRamp"))
+        .unwrap_or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                .unwrap_or_else(|| PathBuf::from("."))
+        });
+    base.join("settings.tsv")
+}
+
+fn write_text_atomic(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("建立設定目錄失敗: {e}"))?;
+    }
+    let seq = SETTINGS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+    {
+        use std::io::Write;
+        let mut f = fs::File::create(&tmp).map_err(|e| format!("寫入設定失敗: {e}"))?;
+        f.write_all(content.as_bytes())
+            .map_err(|e| format!("寫入設定失敗: {e}"))?;
+        f.sync_all().map_err(|e| format!("同步設定失敗: {e}"))?;
+    }
+    let src_w = wide(&tmp.to_string_lossy());
+    let dst_w = wide(&path.to_string_lossy());
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        let _ = fs::remove_file(&tmp);
+        return Err("更新設定檔失敗".to_string());
+    }
+    Ok(())
 }
 
 impl ProcessClassifier {
@@ -178,7 +481,77 @@ impl ProcessClassifier {
                 updated_at: None,
                 nodes: HashMap::new(),
             }),
+            rules: Mutex::new(MonitorRules::default()),
+            rules_version: AtomicU64::new(1),
+            settings_file: default_settings_path(),
         }
+    }
+
+    pub fn load_settings(&self) -> Result<(), String> {
+        let raw = match fs::read_to_string(&self.settings_file) {
+            Ok(s) => s,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(format!("讀取設定失敗: {err}")),
+        };
+        let loaded = MonitorRules::decode_tsv(&raw);
+        *lock_unpoison(&self.rules) = loaded;
+        self.rules_version.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn rules_version(&self) -> u64 {
+        self.rules_version.load(Ordering::Acquire)
+    }
+
+    pub fn rules_snapshot(&self) -> MonitorRules {
+        lock_unpoison(&self.rules).clone()
+    }
+
+    pub fn toggle_agent(&self, agent: AgentId) -> Result<bool, String> {
+        let (enabled, encoded) = {
+            let mut rules = lock_unpoison(&self.rules);
+            let next = !rules.enabled_agents[agent.idx()];
+            rules.enabled_agents[agent.idx()] = next;
+            (next, rules.encode_tsv())
+        };
+        self.rules_version.fetch_add(1, Ordering::Release);
+        write_text_atomic(&self.settings_file, &encoded)?;
+        Ok(enabled)
+    }
+
+    pub fn add_custom_exe(&self, raw: &str) -> Result<String, String> {
+        let norm = normalize_custom_exe_name(raw)?;
+        let encoded = {
+            let mut rules = lock_unpoison(&self.rules);
+            if rules.custom_exes.iter().any(|c| c == &norm) {
+                return Err(format!("{norm} 已在自訂清單"));
+            }
+            if rules.custom_exes.len() >= MAX_CUSTOM_RULES {
+                return Err(format!("自訂程式上限為 {MAX_CUSTOM_RULES} 個"));
+            }
+            rules.custom_exes.push(norm.clone());
+            rules.custom_exes.sort();
+            rules.encode_tsv()
+        };
+        self.rules_version.fetch_add(1, Ordering::Release);
+        write_text_atomic(&self.settings_file, &encoded)?;
+        Ok(norm)
+    }
+
+    pub fn remove_custom_exe(&self, exe_name: &str) -> Result<bool, String> {
+        let norm = exe_name.trim().to_ascii_lowercase();
+        let (removed, encoded) = {
+            let mut rules = lock_unpoison(&self.rules);
+            let before = rules.custom_exes.len();
+            rules.custom_exes.retain(|c| c != &norm);
+            let changed = rules.custom_exes.len() != before;
+            (changed, rules.encode_tsv())
+        };
+        if removed {
+            self.rules_version.fetch_add(1, Ordering::Release);
+            write_text_atomic(&self.settings_file, &encoded)?;
+        }
+        Ok(removed)
     }
 
     pub fn identify(&self, peer: SocketAddr, listen_port: u16) -> ClientIdentity {
@@ -207,7 +580,9 @@ impl ProcessClassifier {
         if pid == 0 || pid == std::process::id() {
             return ClientIdentity {
                 group: AiGroup::Other,
+                agent: None,
                 exe_name: "unknown".to_string(),
+                monitored: false,
             };
         }
         let need_refresh = {
@@ -233,8 +608,9 @@ impl ProcessClassifier {
                 }
             }
         }
+        let rules = lock_unpoison(&self.rules).clone();
         let cache = lock_unpoison(&self.cache);
-        resolve_identity_in_nodes(&cache.nodes, pid)
+        resolve_identity_in_nodes(&cache.nodes, pid, &rules)
     }
 }
 
@@ -250,12 +626,26 @@ pub fn is_excluded_browser(name: &str) -> bool {
     BROWSERS.iter().any(|b| name.eq_ignore_ascii_case(b))
 }
 
-fn resolve_identity_in_nodes(nodes: &HashMap<u32, ProcNode>, pid: u32) -> ClientIdentity {
+fn resolve_identity_in_nodes(
+    nodes: &HashMap<u32, ProcNode>,
+    pid: u32,
+    rules: &MonitorRules,
+) -> ClientIdentity {
     let exe_name = nodes
         .get(&pid)
         .map(|n| n.exe_name.clone())
         .unwrap_or_else(|| format!("pid:{pid}"));
+    if rules.has_custom_exe(&exe_name) {
+        return ClientIdentity {
+            group: AiGroup::Other,
+            agent: None,
+            exe_name,
+            monitored: true,
+        };
+    }
     let mut group = AiGroup::Other;
+    let mut matched_agent = None;
+    let mut monitored = false;
     let mut cur = pid;
     let mut visited = [0u32; 8];
     for step in 0..visited.len() {
@@ -266,12 +656,21 @@ fn resolve_identity_in_nodes(nodes: &HashMap<u32, ProcNode>, pid: u32) -> Client
         let Some(node) = nodes.get(&cur) else {
             break;
         };
+        if step > 0 && rules.has_custom_exe(&node.exe_name) {
+            group = AiGroup::Other;
+            matched_agent = None;
+            monitored = true;
+            break;
+        }
         if step == 0 && is_excluded_browser(&node.exe_name) {
             break;
         }
-        let g = classify_exe(&node.exe_name);
-        if g != AiGroup::Other {
-            group = g;
+        if let Some(agent) = classify_agent(&node.exe_name) {
+            if rules.is_agent_enabled(agent) {
+                group = agent.group();
+                matched_agent = Some(agent);
+                monitored = true;
+            }
             break;
         }
         if node.parent_pid == 0 || node.parent_pid == cur {
@@ -279,11 +678,25 @@ fn resolve_identity_in_nodes(nodes: &HashMap<u32, ProcNode>, pid: u32) -> Client
         }
         cur = node.parent_pid;
     }
-    ClientIdentity { group, exe_name }
+    ClientIdentity {
+        group,
+        agent: matched_agent,
+        exe_name,
+        monitored,
+    }
 }
 
 #[cfg(test)]
 pub fn resolve_group_for_test(entries: &[(u32, u32, &str)], pid: u32) -> AiGroup {
+    resolve_identity_for_test(entries, pid, &MonitorRules::default()).group
+}
+
+#[cfg(test)]
+pub fn resolve_identity_for_test(
+    entries: &[(u32, u32, &str)],
+    pid: u32,
+    rules: &MonitorRules,
+) -> ClientIdentity {
     let nodes: HashMap<u32, ProcNode> = entries
         .iter()
         .map(|&(p, pp, name)| {
@@ -296,28 +709,57 @@ pub fn resolve_group_for_test(entries: &[(u32, u32, &str)], pid: u32) -> AiGroup
             )
         })
         .collect();
-    resolve_identity_in_nodes(&nodes, pid).group
+    resolve_identity_in_nodes(&nodes, pid, rules)
 }
 
-pub fn classify_exe(name: &str) -> AiGroup {
+pub fn classify_agent(name: &str) -> Option<AgentId> {
     let lower = name.to_ascii_lowercase();
     if lower == "agy.exe"
         || lower == "antigravity.exe"
         || lower == "language_server.exe"
         || lower.starts_with("agy-")
     {
-        return AiGroup::Agy;
+        return Some(AgentId::Agy);
     }
     if lower == "claude.exe" || lower.starts_with("claude-") {
-        return AiGroup::Claude;
+        return Some(AgentId::Claude);
     }
-    if lower == "codex.exe"
-        || lower.starts_with("codex-")
-        || lower == "chatgpt.exe"
+    if lower == "codex.exe" || lower.starts_with("codex-") || lower == "chatgpt.exe" {
+        return Some(AgentId::Codex);
+    }
+    if lower == "opencode.exe" || lower.starts_with("opencode-") {
+        return Some(AgentId::OpenCode);
+    }
+    if lower == "cline.exe" || lower.starts_with("cline-") {
+        return Some(AgentId::Cline);
+    }
+    if lower == "cursor.exe" || lower.starts_with("cursor-") {
+        return Some(AgentId::Cursor);
+    }
+    if lower == "windsurf.exe" || lower.starts_with("windsurf-") {
+        return Some(AgentId::Windsurf);
+    }
+    if lower == "aider.exe" || lower.starts_with("aider-") {
+        return Some(AgentId::Aider);
+    }
+    if lower == "gemini.exe" || lower.starts_with("gemini-") {
+        return Some(AgentId::Gemini);
+    }
+    if lower == "copilot.exe" || lower.starts_with("copilot-") {
+        return Some(AgentId::Copilot);
+    }
+    if lower == "roo.exe"
+        || lower == "roocode.exe"
+        || lower == "kilo.exe"
+        || lower == "kilocode.exe"
     {
-        return AiGroup::Codex;
+        return Some(AgentId::Roo);
     }
-    AiGroup::Other
+    None
+}
+
+pub fn classify_exe(name: &str) -> AiGroup {
+    classify_agent(name).map(|a| a.group()).unwrap_or(AiGroup::Other)
 }
 
 fn port_from_network_u32(val: u32) -> u16 {

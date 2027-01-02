@@ -14,7 +14,7 @@ use crate::net_util::{
     is_private_ip, lock_unpoison, refill_tokens, wait_timeout_unpoison, wait_unpoison,
 };
 use crate::packet::{extract_tls_sni, parse_ip_packet};
-use crate::proc_lookup::{AiGroup, ClientIdentity, ProcessClassifier};
+use crate::proc_lookup::{AgentId, AiGroup, ClientIdentity, ProcessClassifier, AGENT_BUCKET_COUNT};
 use crate::stats::Stats;
 
 const WINDIVERT_LAYER_NETWORK: i32 = 0;
@@ -322,6 +322,9 @@ pub fn verify_lso_debt_cap() {
                 data: vec![0u8; 32 * 1024],
                 addr: WinDivertAddress::default(),
                 group: AiGroup::Agy,
+                agent: Some(AgentId::Agy),
+                lane_idx: AgentId::Agy.idx(),
+                monitored: true,
                 exe_name: "agy.exe".to_string(),
                 target_label: "a.googleapis.com:443".to_string(),
                 is_tcp: true,
@@ -362,6 +365,7 @@ struct FlowMeta {
     target_label: String,
     has_sni: bool,
     bytes_sent: u64,
+    rules_version: u64,
     id_checked: Instant,
     last_seen: Instant,
 }
@@ -387,15 +391,21 @@ impl FlowTracker {
         stats: &Stats,
     ) -> (ClientIdentity, String, bool) {
         let now = Instant::now();
+        let rules_ver = classifier.rules_version();
         let pkt_sni = extract_tls_sni(payload);
         let needs_lookup = {
             let mut ft = lock_unpoison(flows);
             if let Some(meta) = ft.flows.get_mut(&key) {
                 if pkt_sni.is_some() {
                     meta.bytes_sent = 0;
-                    Some(Some((meta.identity.group, meta.target_label.clone())))
-                } else if meta.identity.group == AiGroup::Other
-                    && now.saturating_duration_since(meta.id_checked) >= OTHER_RECHECK_TTL
+                    Some(if meta.identity.monitored {
+                        Some((meta.identity.group, meta.identity.agent, meta.target_label.clone()))
+                    } else {
+                        None
+                    })
+                } else if meta.rules_version != rules_ver
+                    || (!meta.identity.monitored
+                        && now.saturating_duration_since(meta.id_checked) >= OTHER_RECHECK_TTL)
                 {
                     meta.id_checked = now;
                     Some(None)
@@ -407,9 +417,9 @@ impl FlowTracker {
                     if now.saturating_duration_since(ft.last_prune) >= PRUNE_INTERVAL {
                         let evicted = ft.collect_pruned(now);
                         drop(ft);
-                        for (_, g, label) in evicted {
-                            if g != AiGroup::Other {
-                                stats.on_connection_end(g, &label);
+                        for (_, g, ag, monitored, label) in evicted {
+                            if monitored {
+                                stats.on_connection_end_agent(g, ag, &label);
                             }
                         }
                     }
@@ -422,47 +432,56 @@ impl FlowTracker {
         let prev_to_end = needs_lookup.flatten();
         let identity =
             classifier.identify_socket(key.is_tcp, key.local_ip, key.local_port, key.remote_ip, key.remote_port);
-        let mut to_end: Vec<(AiGroup, String)> = Vec::new();
-        let mut to_start: Option<(AiGroup, String, String)> = None;
+        let mut to_end: Vec<(AiGroup, Option<AgentId>, String)> = Vec::new();
+        let mut to_start: Option<(AiGroup, Option<AgentId>, String, String)> = None;
         let result = {
             let mut ft = lock_unpoison(flows);
-            if let Some((old_g, old_lbl)) = prev_to_end {
-                if old_g != AiGroup::Other {
-                    to_end.push((old_g, old_lbl));
-                }
+            if let Some((old_g, old_ag, old_lbl)) = prev_to_end {
+                to_end.push((old_g, old_ag, old_lbl));
                 ft.flows.remove(&key);
             }
             if !ft.flows.contains_key(&key) && ft.flows.len() >= MAX_TRACKED_FLOWS {
                 let evicted = ft.collect_pruned(now);
-                for (_, g, label) in evicted {
-                    if g != AiGroup::Other {
-                        to_end.push((g, label));
+                for (_, g, ag, monitored, label) in evicted {
+                    if monitored {
+                        to_end.push((g, ag, label));
                     }
                 }
                 if ft.flows.len() >= MAX_TRACKED_FLOWS {
-                    if let Some((ev_k, ev_g, ev_lbl)) = ft.pick_oldest_eviction() {
+                    if let Some((ev_k, ev_g, ev_ag, ev_mon, ev_lbl)) = ft.pick_oldest_eviction() {
                         ft.flows.remove(&ev_k);
-                        if ev_g != AiGroup::Other {
-                            to_end.push((ev_g, ev_lbl));
+                        if ev_mon {
+                            to_end.push((ev_g, ev_ag, ev_lbl));
                         }
                     }
                 }
             }
             let entry = match ft.flows.get_mut(&key) {
                 Some(meta) => {
-                    if meta.identity.group == AiGroup::Other && identity.group != AiGroup::Other {
-                        meta.identity = identity;
-                        to_start = Some((
-                            meta.identity.group,
-                            meta.identity.exe_name.clone(),
-                            meta.target_label.clone(),
-                        ));
-                    }
+                    let was_mon = meta.identity.monitored;
+                    let old_g = meta.identity.group;
+                    let old_ag = meta.identity.agent;
+                    let old_lbl = meta.target_label.clone();
                     if !meta.has_sni {
                         if let Some(ref sni) = pkt_sni {
                             meta.target_label = format!("{sni}:{}", key.remote_port);
                             meta.has_sni = true;
                         }
+                    }
+                    if meta.rules_version != rules_ver || (!was_mon && identity.monitored) {
+                        if was_mon && (!identity.monitored || old_g != identity.group || old_ag != identity.agent) {
+                            to_end.push((old_g, old_ag, old_lbl));
+                        }
+                        if identity.monitored && (!was_mon || old_g != identity.group || old_ag != identity.agent) {
+                            to_start = Some((
+                                identity.group,
+                                identity.agent,
+                                identity.exe_name.clone(),
+                                meta.target_label.clone(),
+                            ));
+                        }
+                        meta.identity = identity;
+                        meta.rules_version = rules_ver;
                     }
                     meta.id_checked = now;
                     meta.last_seen = now;
@@ -473,9 +492,10 @@ impl FlowTracker {
                     let target_label = pkt_sni
                         .map(|h| format!("{h}:{}", key.remote_port))
                         .unwrap_or_else(|| format!("{}:{}", key.remote_ip, key.remote_port));
-                    if identity.group != AiGroup::Other {
+                    if identity.monitored {
                         to_start = Some((
                             identity.group,
+                            identity.agent,
                             identity.exe_name.clone(),
                             target_label.clone(),
                         ));
@@ -485,6 +505,7 @@ impl FlowTracker {
                         target_label,
                         has_sni,
                         bytes_sent: 0,
+                        rules_version: rules_ver,
                         id_checked: now,
                         last_seen: now,
                     })
@@ -494,11 +515,11 @@ impl FlowTracker {
             entry.bytes_sent = entry.bytes_sent.saturating_add(payload.len() as u64);
             (entry.identity.clone(), entry.target_label.clone(), is_fast)
         };
-        for (g, label) in to_end {
-            stats.on_connection_end(g, &label);
+        for (g, ag, label) in to_end {
+            stats.on_connection_end_agent(g, ag, &label);
         }
-        if let Some((g, exe, label)) = to_start {
-            stats.on_connection_start(g, &exe, &label, false);
+        if let Some((g, ag, exe, label)) = to_start {
+            stats.on_connection_start_agent(g, ag, &exe, &label, false);
         }
         result
     }
@@ -507,49 +528,62 @@ impl FlowTracker {
         let now = Instant::now();
         let meta = self.flows.get_mut(&key)?;
         meta.last_seen = now;
-        if meta.identity.group == AiGroup::Other {
-            return None;
-        }
         Some((meta.identity.clone(), meta.target_label.clone()))
     }
 
-    fn collect_pruned(&mut self, now: Instant) -> Vec<(FlowKey, AiGroup, String)> {
+    fn collect_pruned(&mut self, now: Instant) -> Vec<(FlowKey, AiGroup, Option<AgentId>, bool, String)> {
         self.last_prune = now;
-        let expired: Vec<(FlowKey, AiGroup, String)> = self
+        let expired: Vec<(FlowKey, AiGroup, Option<AgentId>, bool, String)> = self
             .flows
             .iter()
             .filter(|(_, m)| now.saturating_duration_since(m.last_seen) >= FLOW_IDLE_EXPIRE)
-            .map(|(k, m)| (*k, m.identity.group, m.target_label.clone()))
+            .map(|(k, m)| {
+                (
+                    *k,
+                    m.identity.group,
+                    m.identity.agent,
+                    m.identity.monitored,
+                    m.target_label.clone(),
+                )
+            })
             .collect();
-        for (k, _, _) in &expired {
+        for (k, _, _, _, _) in &expired {
             self.flows.remove(k);
         }
         expired
     }
 
-    fn pick_oldest_eviction(&self) -> Option<(FlowKey, AiGroup, String)> {
+    fn pick_oldest_eviction(&self) -> Option<(FlowKey, AiGroup, Option<AgentId>, bool, String)> {
         self.flows
             .iter()
-            .filter(|(_, m)| m.identity.group == AiGroup::Other)
+            .filter(|(_, m)| !m.identity.monitored)
             .min_by_key(|(_, m)| m.last_seen)
             .or_else(|| self.flows.iter().min_by_key(|(_, m)| m.last_seen))
-            .map(|(k, m)| (*k, m.identity.group, m.target_label.clone()))
+            .map(|(k, m)| {
+                (
+                    *k,
+                    m.identity.group,
+                    m.identity.agent,
+                    m.identity.monitored,
+                    m.target_label.clone(),
+                )
+            })
     }
 
     fn close_all(&mut self, stats: &Stats) {
-        let items: Vec<(AiGroup, String)> = self
+        let items: Vec<(AiGroup, Option<AgentId>, String)> = self
             .flows
             .drain()
             .filter_map(|(_, m)| {
-                if m.identity.group != AiGroup::Other {
-                    Some((m.identity.group, m.target_label))
+                if m.identity.monitored {
+                    Some((m.identity.group, m.identity.agent, m.target_label))
                 } else {
                     None
                 }
             })
             .collect();
-        for (g, label) in items {
-            stats.on_connection_end(g, &label);
+        for (g, ag, label) in items {
+            stats.on_connection_end_agent(g, ag, &label);
         }
     }
 }
@@ -558,6 +592,9 @@ struct QueuedPacket {
     data: Vec<u8>,
     addr: WinDivertAddress,
     group: AiGroup,
+    agent: Option<AgentId>,
+    lane_idx: usize,
+    monitored: bool,
     exe_name: String,
     target_label: String,
     is_tcp: bool,
@@ -591,7 +628,7 @@ struct ShaperState {
     interactive: VecDeque<QueuedPacket>,
     interactive_bytes: usize,
     interactive_streak: u32,
-    lanes: [LaneQueue; 3],
+    lanes: [LaneQueue; AGENT_BUCKET_COUNT],
     virtual_clock: u64,
     paused: bool,
     shutdown: bool,
@@ -612,7 +649,7 @@ impl ShaperState {
             interactive: VecDeque::new(),
             interactive_bytes: 0,
             interactive_streak: 0,
-            lanes: [LaneQueue::new(now), LaneQueue::new(now), LaneQueue::new(now)],
+            lanes: std::array::from_fn(|_| LaneQueue::new(now)),
             virtual_clock: 0,
             paused: false,
             shutdown: false,
@@ -634,7 +671,7 @@ impl ShaperState {
 
     fn enqueue(&mut self, pkt: QueuedPacket, is_interactive: bool) -> Option<QueuedPacket> {
         let now = Instant::now();
-        if pkt.group == AiGroup::Other {
+        if !pkt.monitored {
             return Some(pkt);
         }
         if is_interactive {
@@ -647,7 +684,7 @@ impl ShaperState {
             self.bump_epoch();
             return None;
         }
-        let gi = pkt.group.idx();
+        let gi = pkt.lane_idx.min(AGENT_BUCKET_COUNT - 1);
         let catchup_floor = self.virtual_clock.saturating_sub(self.burst_bytes as u64);
         let vclock = self.virtual_clock;
         let lane = &mut self.lanes[gi];
@@ -1121,8 +1158,10 @@ fn recv_loop(
         let payload = &pkt_bytes[parsed.payload_offset..parsed.payload_offset + parsed.payload_len];
         let (identity, target_label, is_fast) =
             FlowTracker::resolve_outbound(&flows, key, payload, &classifier, &stats);
-        if identity.group == AiGroup::Other {
-            let _ = send_raw(api, handle, pkt_bytes, &addr);
+        if !identity.monitored {
+            if send_raw(api, handle, pkt_bytes, &addr) && identity.exe_name != "unknown" {
+                stats.record_app_upload(&identity.exe_name, n as u64);
+            }
             continue;
         }
         let is_interactive = parsed.payload_len <= INTERACTIVE_PAYLOAD_MAX
@@ -1137,6 +1176,9 @@ fn recv_loop(
                     data: pkt_bytes.to_vec(),
                     addr,
                     group: identity.group,
+                    agent: identity.agent,
+                    lane_idx: identity.lane_idx(),
+                    monitored: true,
                     exe_name: identity.exe_name.clone(),
                     target_label: target_label.clone(),
                     is_tcp: parsed.is_tcp,
@@ -1149,7 +1191,15 @@ fn recv_loop(
             }
         };
         if pass_now && send_raw(api, handle, pkt_bytes, &addr) {
-            stats.on_upload(identity.group, &identity.exe_name, &target_label, n as u64, false);
+            stats.on_upload_agent(
+                identity.group,
+                identity.agent,
+                &identity.exe_name,
+                &target_label,
+                n as u64,
+                false,
+            );
+            stats.record_app_upload(&identity.exe_name, n as u64);
         }
     }
     lock_unpoison(&flows).close_all(&stats);
@@ -1217,7 +1267,15 @@ fn pacer_loop(
         for pkt in ready {
             let len = pkt.data.len() as u64;
             if send_raw(api, handle, &pkt.data, &pkt.addr) {
-                stats.on_upload(pkt.group, &pkt.exe_name, &pkt.target_label, len, false);
+                stats.on_upload_agent(
+                    pkt.group,
+                    pkt.agent,
+                    &pkt.exe_name,
+                    &pkt.target_label,
+                    len,
+                    false,
+                );
+                stats.record_app_upload(&pkt.exe_name, len);
             }
         }
     }
@@ -1277,7 +1335,19 @@ fn sniff_loop(
             .ok()
             .and_then(|mut ft| ft.resolve_inbound_known(key));
         if let Some((identity, target_label)) = found {
-            stats.on_download(identity.group, &identity.exe_name, &target_label, n as u64, false);
+            if identity.monitored {
+                stats.on_download_agent(
+                    identity.group,
+                    identity.agent,
+                    &identity.exe_name,
+                    &target_label,
+                    n as u64,
+                    false,
+                );
+            }
+            if identity.exe_name != "unknown" {
+                stats.record_app_download_try(&identity.exe_name, n as u64);
+            }
         }
     }
 }

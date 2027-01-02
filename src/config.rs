@@ -88,3 +88,60 @@ pub fn resolve_slice_bytes(rate_bps: f64, burst_bytes: usize, configured: usize)
     };
     raw.min(burst_bytes.max(256))
 }
+
+pub fn parse_custom_rate_kbps(input: &str) -> Result<u64, String> {
+    let raw = input.trim();
+    if raw.is_empty() {
+        return Err("請輸入上限數值".to_string());
+    }
+    let lower = raw.to_ascii_lowercase();
+    let (num_str, multiplier) = if let Some(s) = lower.strip_suffix("mbps") {
+        (s.trim(), 1000.0)
+    } else if let Some(s) = lower.strip_suffix('m') {
+        (s.trim(), 1000.0)
+    } else if let Some(s) = lower.strip_suffix("kbps") {
+        (s.trim(), 1.0)
+    } else if let Some(s) = lower.strip_suffix('k') {
+        (s.trim(), 1.0)
+    } else {
+        (lower.as_str(), 1000.0)
+    };
+    if num_str.is_empty() {
+        return Err("格式無效，例: 1.5 或 800k".to_string());
+    }
+    let val = num_str
+        .parse::<f64>()
+        .map_err(|_| "格式無效，例: 1.5 或 800k".to_string())?;
+    if !val.is_finite() || val < 0.0 {
+        return Err("數值須為非負數字".to_string());
+    }
+    if val == 0.0 {
+        return Ok(0);
+    }
+    let kbps_f = (val * multiplier).round();
+    if !kbps_f.is_finite() || kbps_f > MAX_UPLOAD_KBPS as f64 {
+        return Err(format!("上限不可超過 {} Mbps", MAX_UPLOAD_KBPS / 1000));
+    }
+    let kbps = kbps_f as u64;
+    if kbps == 0 {
+        return Err("數值過小，不限請輸入 0".to_string());
+    }
+    Ok(kbps)
+}
+
+pub fn format_rate_input_mbps(kbps: u64) -> String {
+    if kbps == 0 {
+        return "0".to_string();
+    }
+    let whole = kbps / 1000;
+    let frac = kbps % 1000;
+    if frac == 0 {
+        format!("{whole}")
+    } else {
+        let mut frac_str = format!("{frac:03}");
+        while frac_str.ends_with('0') {
+            frac_str.pop();
+        }
+        format!("{whole}.{frac_str}")
+    }
+}

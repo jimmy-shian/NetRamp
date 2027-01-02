@@ -13,7 +13,7 @@ use crate::limiter::{FlowState, RampLimiter};
 use crate::net_util::{
     dial_target, enable_keepalive, is_bypass_host, is_private_ip, parse_host_port, read_http_head,
 };
-use crate::proc_lookup::{AiGroup, ClientIdentity, ProcessClassifier};
+use crate::proc_lookup::{AgentId, AiGroup, ClientIdentity, ProcessClassifier};
 use crate::stats::Stats;
 use crate::windivert::WinDivertEngine;
 
@@ -27,12 +27,14 @@ const HALF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 struct ConnGuard<'a> {
     stats: &'a Stats,
     group: AiGroup,
+    agent: Option<AgentId>,
     target: &'a str,
 }
 
 impl Drop for ConnGuard<'_> {
     fn drop(&mut self) {
-        self.stats.on_connection_end(self.group, self.target);
+        self.stats
+            .on_connection_end_agent(self.group, self.agent, self.target);
     }
 }
 
@@ -199,7 +201,7 @@ fn handle_connect(
             return;
         }
     };
-    let mut bypass = is_bypass_host(&target.key, &ctx.config.bypass_hosts);
+    let mut bypass = is_bypass_host(&target.key, &ctx.config.bypass_hosts) || !identity.monitored;
     let _lease = if bypass {
         None
     } else {
@@ -239,11 +241,17 @@ fn handle_connect(
     let _ = upstream.set_write_timeout(Some(IO_WRITE_TIMEOUT));
     let target_label = format_target_label(&target.key, target.port);
     let lane = lane_key(identity.group, &identity.exe_name);
-    ctx.stats
-        .on_connection_start(identity.group, &identity.exe_name, &target_label, bypass);
+    ctx.stats.on_connection_start_agent(
+        identity.group,
+        identity.agent,
+        &identity.exe_name,
+        &target_label,
+        bypass,
+    );
     let _conn_guard = ConnGuard {
         stats: &ctx.stats,
         group: identity.group,
+        agent: identity.agent,
         target: &target_label,
     };
     let mut flow = ctx.limiter.new_flow(&lane);
@@ -252,6 +260,7 @@ fn handle_connect(
             &mut upstream,
             &leftover,
             identity.group,
+            identity.agent,
             &identity.exe_name,
             &target_label,
             bypass,
@@ -267,6 +276,7 @@ fn handle_connect(
         client,
         upstream,
         identity.group,
+        identity.agent,
         identity.exe_name,
         target_label.clone(),
         bypass,
@@ -296,7 +306,7 @@ fn handle_http(
             return;
         }
     };
-    let mut bypass = is_bypass_host(&target.key, &ctx.config.bypass_hosts);
+    let mut bypass = is_bypass_host(&target.key, &ctx.config.bypass_hosts) || !identity.monitored;
     let _lease = if bypass {
         None
     } else {
@@ -331,11 +341,17 @@ fn handle_http(
     let _ = upstream.set_write_timeout(Some(IO_WRITE_TIMEOUT));
     let target_label = format_http_label(method, &target.key, &path);
     let lane = lane_key(identity.group, &identity.exe_name);
-    ctx.stats
-        .on_connection_start(identity.group, &identity.exe_name, &target_label, bypass);
+    ctx.stats.on_connection_start_agent(
+        identity.group,
+        identity.agent,
+        &identity.exe_name,
+        &target_label,
+        bypass,
+    );
     let _conn_guard = ConnGuard {
         stats: &ctx.stats,
         group: identity.group,
+        agent: identity.agent,
         target: &target_label,
     };
     let mut flow = ctx.limiter.new_flow(&lane);
@@ -343,6 +359,7 @@ fn handle_http(
         &mut upstream,
         rewritten.as_bytes(),
         identity.group,
+        identity.agent,
         &identity.exe_name,
         &target_label,
         bypass,
@@ -359,6 +376,7 @@ fn handle_http(
             &mut upstream,
             &leftover,
             identity.group,
+            identity.agent,
             &identity.exe_name,
             &target_label,
             bypass,
@@ -374,6 +392,7 @@ fn handle_http(
         client,
         upstream,
         identity.group,
+        identity.agent,
         identity.exe_name,
         target_label.clone(),
         bypass,
@@ -445,6 +464,7 @@ fn relay_duplex(
     client: TcpStream,
     upstream: TcpStream,
     group: AiGroup,
+    agent: Option<AgentId>,
     exe_name: String,
     target_label: String,
     bypass: bool,
@@ -501,6 +521,7 @@ fn relay_duplex(
                             &mut upstream_ul,
                             &buf[..n],
                             group,
+                            agent,
                             &exe_ul,
                             &target_ul,
                             bypass,
@@ -556,7 +577,10 @@ fn relay_duplex(
                     break;
                 }
                 ctx.stats
-                    .on_download(group, &exe_name, &target_label, n as u64, bypass);
+                    .on_download_agent(group, agent, &exe_name, &target_label, n as u64, bypass);
+                if exe_name != "unknown" {
+                    ctx.stats.record_app_download_try(&exe_name, n as u64);
+                }
             }
             Err(ref err) if is_timeout_err(err) => continue,
             Err(_) => {
@@ -575,6 +599,7 @@ fn write_paced(
     dst: &mut TcpStream,
     mut data: &[u8],
     group: AiGroup,
+    agent: Option<AgentId>,
     exe_name: &str,
     target_label: &str,
     bypass: bool,
@@ -597,7 +622,10 @@ fn write_paced(
         };
         let end = granted.min(data.len());
         dst.write_all(&data[..end])?;
-        stats.on_upload(group, exe_name, target_label, end as u64, bypass);
+        stats.on_upload_agent(group, agent, exe_name, target_label, end as u64, bypass);
+        if exe_name != "unknown" {
+            stats.record_app_upload(exe_name, end as u64);
+        }
         data = &data[end..];
     }
     Ok(())
